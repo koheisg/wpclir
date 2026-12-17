@@ -2,6 +2,12 @@
 name = "wpclir"
 version = "0.1.0"
 edition = "2024"
+description = "A fast, PHP-free reimplementation of WP-CLI commands"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/koheisg/wpclir"
+readme = "README.md"
+keywords = ["wordpress", "wp-cli", "cli", "mysql"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 anyhow = "1.0.105"

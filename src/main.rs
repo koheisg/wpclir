@@ -1,0 +1,46 @@
+//! wpr: PHP を使わない WP-CLI 互換ツール（wpclir）
+
+mod commands;
+mod config;
+mod db;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser, Debug)]
+#[command(name = "wpr", version, about = "PHP を使わない WP-CLI 互換ツール")]
+struct Cli {
+    /// 読む設定ファイル（省略時はカレントディレクトリから上へ wp-config.php を探す）
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// サイトのオプションを読む・書く
+    #[command(subcommand)]
+    Option(commands::option::OptionCmd),
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if let Err(e) = run(&cli) {
+        eprintln!("Error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: &Cli) -> Result<()> {
+    let path = match &cli.config {
+        Some(p) => p.clone(),
+        None => config::find_default(&std::env::current_dir()?)?,
+    };
+    let cfg = config::WpConfig::load(&path)?;
+    match &cli.command {
+        Command::Option(cmd) => commands::option::run(cmd, &cfg),
+    }
+}

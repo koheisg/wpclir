@@ -3,6 +3,8 @@
 mod commands;
 mod config;
 mod db;
+#[allow(dead_code)] // 次のステップで option get から使う
+mod serialized;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

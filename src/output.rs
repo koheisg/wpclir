@@ -304,6 +304,14 @@ fn export_float(f: f64) -> String {
     s
 }
 
+/// serialize の d:（serialize_precision = -1）。var_export と違い ".0" は付けない。
+pub fn serialize_float(f: f64) -> String {
+    match special(f) {
+        Some(s) => s.to_string(),
+        None => layout(f, None, 17, 'E'),
+    }
+}
+
 /// json_encode（serialize_precision = -1）。INF と NAN は PHP と同じく失敗。
 fn json_float(f: f64) -> Option<String> {
     if special(f).is_some() {

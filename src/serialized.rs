@@ -3,6 +3,7 @@
 //! - 文字列は PHP と同じくバイト列として扱う（`s:` の長さはバイト数）。
 //! - 配列・オブジェクトのキー順はそのまま保つ。
 //! - 壊れたデータは `Err` を返す。呼び出し側はその値に手を付けずに元の文字列のまま扱う。
+//! - `serialize` で PHP の serialize() と同じバイト列に書き戻せる。
 //! - 二重シリアライズは 1 段だけほどく（PHP の unserialize と同じ）。中の文字列を
 //!   さらにほどくかどうかは呼び出し側が決める（search-replace では再帰的にほどく）。
 
@@ -107,6 +108,97 @@ pub fn looks_serialized(input: &[u8]) -> bool {
         b's' | b'a' | b'O' | b'E' => matches!(last, b';' | b'}'),
         b'b' | b'i' | b'd' => last == b';',
         _ => false,
+    }
+}
+
+/// PHP の serialize() と同じバイト列を返す。unserialize した値をそのまま渡せば、
+/// PHP が書いたデータと同じバイト列に戻る（参照の番号も、構造を変えなければそのまま使える）。
+#[allow(dead_code)] // 次のステップで search-replace から使う
+pub fn serialize(v: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_value(v, &mut out);
+    out
+}
+
+fn write_sized(s: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(s.len().to_string().as_bytes());
+    out.extend_from_slice(b":\"");
+    out.extend_from_slice(s);
+    out.push(b'"');
+}
+
+fn write_entries(items: &[(Key, Value)], out: &mut Vec<u8>) {
+    out.extend_from_slice(items.len().to_string().as_bytes());
+    out.extend_from_slice(b":{");
+    for (k, v) in items {
+        match k {
+            Key::Int(i) => {
+                out.extend_from_slice(b"i:");
+                out.extend_from_slice(i.to_string().as_bytes());
+                out.push(b';');
+            }
+            Key::Str(s) => {
+                out.extend_from_slice(b"s:");
+                write_sized(s, out);
+                out.push(b';');
+            }
+        }
+        write_value(v, out);
+    }
+    out.push(b'}');
+}
+
+fn write_value(v: &Value, out: &mut Vec<u8>) {
+    match v {
+        Value::Null => out.extend_from_slice(b"N;"),
+        Value::Bool(b) => out.extend_from_slice(if *b { b"b:1;" } else { b"b:0;" }),
+        Value::Int(i) => {
+            out.extend_from_slice(b"i:");
+            out.extend_from_slice(i.to_string().as_bytes());
+            out.push(b';');
+        }
+        Value::Float(f) => {
+            out.extend_from_slice(b"d:");
+            out.extend_from_slice(crate::output::serialize_float(*f).as_bytes());
+            out.push(b';');
+        }
+        Value::Str(s) => {
+            out.extend_from_slice(b"s:");
+            write_sized(s, out);
+            out.push(b';');
+        }
+        Value::Array(items) => {
+            out.extend_from_slice(b"a:");
+            write_entries(items, out);
+        }
+        Value::Object { class, props } => {
+            out.extend_from_slice(b"O:");
+            write_sized(class, out);
+            out.push(b':');
+            write_entries(props, out);
+        }
+        Value::Custom { class, data } => {
+            out.extend_from_slice(b"C:");
+            write_sized(class, out);
+            out.push(b':');
+            out.extend_from_slice(data.len().to_string().as_bytes());
+            out.extend_from_slice(b":{");
+            out.extend_from_slice(data);
+            out.push(b'}');
+        }
+        Value::Enum(name) => {
+            out.extend_from_slice(b"E:");
+            write_sized(name, out);
+            out.push(b';');
+        }
+        Value::Ref { kind, index } => {
+            out.extend_from_slice(match kind {
+                RefKind::Object => b"r:",
+                RefKind::Variable => b"R:",
+            });
+            out.extend_from_slice(index.to_string().as_bytes());
+            out.push(b';');
+        }
     }
 }
 
@@ -705,6 +797,46 @@ mod tests {
                 },
                 true
             )
+        );
+    }
+
+    #[test]
+    fn serialize_round_trips() {
+        // PHP 8.3 の serialize() が出したバイト列
+        for raw in [
+            &b"N;"[..],
+            b"b:1;",
+            b"i:-9223372036854775808;",
+            b"d:1;",
+            b"d:-0;",
+            b"d:1.0E+25;",
+            b"d:0.30000000000000004;",
+            b"d:1.0E-5;",
+            b"d:INF;",
+            b"d:NAN;",
+            "s:9:\"日本語\";".as_bytes(),
+            b"a:2:{i:0;s:19:\"akismet/akismet.php\";i:1;s:9:\"hello.php\";}",
+            b"a:2:{i:0;i:1;i:1;R:2;}",
+            b"O:1:\"P\":2:{s:4:\"\0*\0a\";i:1;s:4:\"\0P\0b\";i:2;}",
+            b"O:8:\"stdClass\":1:{s:4:\"self\";r:1;}",
+            b"C:11:\"ArrayObject\":4:{x:i0}",
+            b"a:1:{s:1:\"s\";E:11:\"Suit:Hearts\";}",
+        ] {
+            let v = unserialize(raw).unwrap();
+            assert_eq!(serialize(&v), raw, "{}", String::from_utf8_lossy(raw));
+        }
+    }
+
+    #[test]
+    fn serialize_recomputes_byte_length() {
+        // search-replace で文字列が変わったら長さを数え直す
+        let mut v = unserialize(b"a:1:{s:3:\"url\";s:18:\"http://example.com\";}").unwrap();
+        if let Value::Array(items) = &mut v {
+            items[0].1 = s("https://例え.jp");
+        }
+        assert_eq!(
+            serialize(&v),
+            "a:1:{s:3:\"url\";s:17:\"https://例え.jp\";}".as_bytes()
         );
     }
 }

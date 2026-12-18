@@ -4,6 +4,8 @@ mod commands;
 mod config;
 mod db;
 mod output;
+#[allow(dead_code)] // 次のステップで search-replace コマンドから使う
+mod replace;
 mod serialized;
 
 use anyhow::Result;

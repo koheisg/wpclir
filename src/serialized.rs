@@ -113,7 +113,6 @@ pub fn looks_serialized(input: &[u8]) -> bool {
 
 /// PHP の serialize() と同じバイト列を返す。unserialize した値をそのまま渡せば、
 /// PHP が書いたデータと同じバイト列に戻る（参照の番号も、構造を変えなければそのまま使える）。
-#[allow(dead_code)] // 次のステップで search-replace から使う
 pub fn serialize(v: &Value) -> Vec<u8> {
     let mut out = Vec::new();
     write_value(v, &mut out);

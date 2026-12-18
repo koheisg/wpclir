@@ -47,6 +47,6 @@ fn run(cli: &Cli) -> Result<()> {
     let cfg = config::WpConfig::load(&path)?;
     match &cli.command {
         Command::Option(cmd) => commands::option::run(cmd, &cfg),
-        Command::SearchReplace(args) => commands::search_replace::run(args, &cfg),
+        Command::SearchReplace(args) => commands::search_replace::run(args, &cfg, &path),
     }
 }

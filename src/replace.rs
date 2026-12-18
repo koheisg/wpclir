@@ -100,7 +100,7 @@ fn str_replace(from: &[u8], to: &[u8], s: &[u8]) -> Vec<u8> {
 }
 
 /// WP-CLI の json_encode_strip_quotes。json_encode できなければ元のまま。
-fn json_strip_quotes(s: &[u8]) -> Vec<u8> {
+pub fn json_strip_quotes(s: &[u8]) -> Vec<u8> {
     match output::json_encode(&Value::Str(s.to_vec())) {
         Some(j) => j.as_bytes()[1..j.len() - 1].to_vec(),
         None => s.to_vec(),

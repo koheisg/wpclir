@@ -24,6 +24,9 @@ wpr option get siteurl
 
 # Or point at a config file explicitly
 wpr --config /path/to/wp-config.php option get blogname --format=json
+
+# Count what search-replace would change (writing is not supported yet)
+wpr search-replace 'http://example.com' 'https://example.com' --dry-run --skip-columns=guid
 ```
 
 ### Config file
@@ -50,7 +53,8 @@ cache if your site uses one.
 - [ ] PHP serialized values in `search-replace`
 - [ ] `option list` / `option update`
 - [ ] `post list` / `post get`
-- [ ] `search-replace` (`--dry-run`, `--export`)
+- [x] `search-replace --dry-run`
+- [ ] `search-replace` (writing, `--export`)
 
 ## Development
 

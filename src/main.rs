@@ -4,7 +4,6 @@ mod commands;
 mod config;
 mod db;
 mod output;
-#[allow(dead_code)] // 次のステップで search-replace コマンドから使う
 mod replace;
 mod serialized;
 
@@ -28,6 +27,8 @@ enum Command {
     /// サイトのオプションを読む・書く
     #[command(subcommand)]
     Option(commands::option::OptionCmd),
+    /// データベースの文字列を置き換える（シリアライズ値にも対応）
+    SearchReplace(commands::search_replace::SearchReplaceArgs),
 }
 
 fn main() {
@@ -46,5 +47,6 @@ fn run(cli: &Cli) -> Result<()> {
     let cfg = config::WpConfig::load(&path)?;
     match &cli.command {
         Command::Option(cmd) => commands::option::run(cmd, &cfg),
+        Command::SearchReplace(args) => commands::search_replace::run(args, &cfg),
     }
 }

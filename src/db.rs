@@ -2,6 +2,7 @@
 
 use crate::config::WpConfig;
 use anyhow::{Context, Result};
+use mysql::prelude::Queryable;
 use mysql::{Conn, OptsBuilder};
 use std::path::Path;
 
@@ -64,7 +65,35 @@ pub fn connect(cfg: &WpConfig) -> Result<Conn> {
         Endpoint::Tcp { host, port } => opts.ip_or_hostname(Some(host.clone())).tcp_port(*port),
         Endpoint::Socket(path) => opts.socket(Some(path.clone())),
     };
-    Conn::new(opts).with_context(|| format!("データベースに接続できませんでした（{endpoint:?}）"))
+    let mut conn = Conn::new(opts).with_context(|| format!("データベースに接続できませんでした（{endpoint:?}）"))?;
+    set_sql_mode(&mut conn)?;
+    Ok(conn)
+}
+
+/// WordPress が DB につなぐときと同じく、sql_mode から WordPress と合わないモードを外す
+/// （wpdb::set_sql_mode、WordPress 7.2.0）。
+fn set_sql_mode(conn: &mut Conn) -> Result<()> {
+    const INCOMPATIBLE: &[&str] = &[
+        "NO_ZERO_DATE",
+        "ONLY_FULL_GROUP_BY",
+        "STRICT_TRANS_TABLES",
+        "STRICT_ALL_TABLES",
+        "TRADITIONAL",
+        "ANSI",
+        "NO_BACKSLASH_ESCAPES",
+    ];
+    let modes: Option<Option<String>> = conn.query_first("SELECT @@SESSION.sql_mode")?;
+    let Some(modes) = modes.flatten().filter(|m| !m.is_empty()) else {
+        return Ok(());
+    };
+    let kept: Vec<String> = modes
+        .split(',')
+        .map(|m| m.to_ascii_uppercase())
+        // SQL に埋め込むので、モード名に使われる文字だけを通す
+        .filter(|m| !INCOMPATIBLE.contains(&m.as_str()) && m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .collect();
+    conn.query_drop(format!("SET SESSION sql_mode='{}'", kept.join(",")))?;
+    Ok(())
 }
 
 /// SET NAMES に埋め込むので英数字と _ だけ許す。

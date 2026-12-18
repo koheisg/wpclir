@@ -92,23 +92,79 @@ pub fn unserialize(input: &[u8]) -> Result<Value, Error> {
     Ok(v)
 }
 
-/// WordPress の is_serialized() に相当するおおまかな判定。前後の空白は無視する。
-/// true でも中身が壊れていることはあるので、実際には unserialize の結果で判断する。
-pub fn looks_serialized(input: &[u8]) -> bool {
-    let s = input.trim_ascii();
-    if s == b"N;" {
+/// PHP の trim() が取り除く文字（空白、タブ、改行、CR、NUL、垂直タブ）で前後を削る。
+pub fn php_trim(s: &[u8]) -> &[u8] {
+    let is_ws = |c: &u8| matches!(*c, b' ' | b'\t' | b'\n' | b'\r' | 0 | 0x0b);
+    let start = s.iter().position(|c| !is_ws(c)).unwrap_or(s.len());
+    let end = s.iter().rposition(|c| !is_ws(c)).map_or(start, |i| i + 1);
+    &s[start..end]
+}
+
+/// WordPress の is_serialized() をそのまま移したもの。`strict` が false なら、
+/// 末尾が ; や } でなくてもよい（maybe_serialize が使う）。
+pub fn is_serialized(data: &[u8], strict: bool) -> bool {
+    let data = php_trim(data);
+    if data == b"N;" {
         return true;
     }
-    if s.len() < 4 || s[1] != b':' {
+    if data.len() < 4 || data[1] != b':' {
         return false;
     }
-    let last = s[s.len() - 1];
-    match s[0] {
-        // WordPress は C: を対象にしない
-        b's' | b'a' | b'O' | b'E' => matches!(last, b';' | b'}'),
-        b'b' | b'i' | b'd' => last == b';',
+    if strict {
+        let last = data[data.len() - 1];
+        if last != b';' && last != b'}' {
+            return false;
+        }
+    } else {
+        let semicolon = data.iter().position(|&c| c == b';');
+        let brace = data.iter().position(|&c| c == b'}');
+        if semicolon.is_none() && brace.is_none() {
+            return false;
+        }
+        if semicolon.is_some_and(|p| p < 3) || brace.is_some_and(|p| p < 4) {
+            return false;
+        }
+    }
+    // "^{token}:[0-9]+:" と "^{token}:[0-9.E+-]+;" の判定
+    let digits_then = |allowed: &dyn Fn(u8) -> bool, end: u8| -> bool {
+        let rest = &data[2..];
+        let n = rest.iter().take_while(|&&c| allowed(c)).count();
+        n > 0 && rest.get(n) == Some(&end)
+    };
+    match data[0] {
+        b's' | b'a' | b'O' | b'E' => {
+            if data[0] == b's' {
+                if strict {
+                    if data[data.len() - 2] != b'"' {
+                        return false;
+                    }
+                } else if !data.contains(&b'"') {
+                    return false;
+                }
+            }
+            digits_then(&|c| c.is_ascii_digit(), b':')
+        }
+        b'b' | b'i' | b'd' => {
+            let ok = digits_then(&|c| c.is_ascii_digit() || b".E+-".contains(&c), b';');
+            if !ok {
+                return false;
+            }
+            if strict {
+                // 最初の ; で終わっていること（正規表現の $ は末尾の改行 1 つも許す）
+                let n = data[2..].iter().take_while(|&&c| c.is_ascii_digit() || b".E+-".contains(&c)).count();
+                let end = 2 + n + 1;
+                end == data.len()
+            } else {
+                true
+            }
+        }
         _ => false,
     }
+}
+
+/// WordPress の is_serialized()（strict）と同じ判定。
+pub fn looks_serialized(input: &[u8]) -> bool {
+    is_serialized(input, true)
 }
 
 /// PHP の serialize() と同じバイト列を返す。unserialize した値をそのまま渡せば、
@@ -206,9 +262,20 @@ fn write_value(v: &Value, out: &mut Vec<u8>) {
 /// （WordPress は壊れた値を false にするが、ここではデータを失わないようにする）。
 pub fn maybe_unserialize(input: &[u8]) -> Value {
     if looks_serialized(input)
-        && let Ok(v) = unserialize(input.trim_ascii())
+        && let Ok(v) = unserialize(php_trim(input))
     {
         return v;
+    }
+    Value::Str(input.to_vec())
+}
+
+/// WordPress の maybe_unserialize() と同じ。壊れた値は PHP の unserialize と同じく false になる。
+/// get_option など、WordPress と同じ判断をしたいところで使う。
+pub fn maybe_unserialize_wp(input: &[u8]) -> Value {
+    if looks_serialized(input) {
+        return unserialize(php_trim(input))
+            .map(|v| resolve_refs(&v).0)
+            .unwrap_or(Value::Bool(false));
     }
     Value::Str(input.to_vec())
 }
@@ -561,7 +628,7 @@ fn parse_float(raw: &[u8]) -> Option<f64> {
 }
 
 /// PHP が配列キーで整数に変換する文字列（"0"、"-5"、"42" など。"05" や "-0" は文字列のまま）。
-fn numeric_key(s: &[u8]) -> Option<i64> {
+pub fn numeric_key(s: &[u8]) -> Option<i64> {
     let digits = s.strip_prefix(b"-").unwrap_or(s);
     let ok = match digits {
         [] => false,

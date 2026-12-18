@@ -14,6 +14,7 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust", "rustls-tls"] }
 regex = "1.13.2"
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [[bin]]
 name = "wpr"

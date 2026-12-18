@@ -169,11 +169,8 @@ pub fn run(args: &SearchReplaceArgs, cfg: &WpConfig, config_path: &Path) -> Resu
             m
         }
     };
-    if out.is_terminal() {
-        writeln!(out, "\x1b[32;1mSuccess:\x1b[0m {msg}")?;
-    } else {
-        writeln!(out, "Success: {msg}")?;
-    }
+    drop(out);
+    crate::output::success(&msg);
     Ok(())
 }
 

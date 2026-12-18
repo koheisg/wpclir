@@ -6,7 +6,7 @@ The command is `wpr`.
 `wpr` reads `wp-config.php` as plain text to get the database settings, then talks to
 MySQL / MariaDB directly. No PHP runtime and no WordPress bootstrap are needed.
 
-> Status: early development. `wpr option get`, `wpr option list` and `wpr search-replace` work so far.
+> Status: early development. `wpr option get`, `wpr option list`, `wpr option update` and `wpr search-replace` work so far.
 > Serialized values (such as `active_plugins`) are shown the same way WP-CLI shows them.
 > This project is not affiliated with the WP-CLI project.
 
@@ -22,6 +22,7 @@ cargo install --git https://github.com/koheisg/wpclir
 # Run inside a WordPress directory (wp-config.php is searched upward from here)
 wpr option get siteurl
 wpr option list --search="i2f_*" --fields=option_name,autoload --format=csv
+wpr option update blogname "My Site"
 
 # Or point at a config file explicitly
 wpr --config /path/to/wp-config.php option get blogname --format=json
@@ -54,7 +55,7 @@ cache if your site uses one.
 - [x] PHP serialized values in `option get` output
 - [x] PHP serialized values in `search-replace`
 - [x] `option list` (table, csv, json, count, yaml, total_bytes, `--unserialize`)
-- [ ] `option update`
+- [x] `option update` (plain and JSON values, `--autoload`; `sanitize_option` not yet)
 - [ ] `post list` / `post get`
 - [x] `search-replace` (`--dry-run`, `--skip-columns`, `--skip-tables`)
 - [ ] `search-replace --export`, `--regex`, table arguments, multisite

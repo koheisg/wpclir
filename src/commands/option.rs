@@ -21,6 +21,19 @@ pub enum OptionCmd {
     },
     /// オプションを一覧する（既定では transient を除く）
     List(ListArgs),
+    /// オプションの値を更新する（なければ追加する）
+    Update {
+        /// オプション名
+        key: String,
+        /// 新しい値（省略すると標準入力から読む）
+        value: Option<String>,
+        /// on / yes なら自動読み込みにし、off / no ならしない
+        #[arg(long, value_name = "AUTOLOAD")]
+        autoload: Option<String>,
+        /// 値の形式（json なら配列なども渡せる）
+        #[arg(long, value_enum, default_value_t = Format::Plaintext)]
+        format: Format,
+    },
 }
 
 #[derive(clap::Args, Debug)]
@@ -99,6 +112,19 @@ pub fn run(cmd: &OptionCmd, cfg: &WpConfig, config_path: &Path) -> Result<()> {
     match cmd {
         OptionCmd::Get { key, format } => get(cfg, key, *format),
         OptionCmd::List(args) => list(cfg, args, config_path),
+        OptionCmd::Update {
+            key,
+            value,
+            autoload,
+            format,
+        } => update(
+            cfg,
+            key,
+            value.as_deref(),
+            autoload.as_deref(),
+            *format,
+            config_path,
+        ),
     }
 }
 
@@ -260,9 +286,11 @@ fn list(cfg: &WpConfig, args: &ListArgs, config_path: &Path) -> Result<()> {
             let v = &mut item[1].1;
             // PHP の empty() と同じく、空文字列と "0" はそのまま
             if let Value::Str(s) = v
-                && !s.is_empty() && s.as_slice() != b"0" {
-                    *v = serialized::resolve_refs(&serialized::maybe_unserialize(s)).0;
-                }
+                && !s.is_empty()
+                && s.as_slice() != b"0"
+            {
+                *v = serialized::resolve_refs(&serialized::maybe_unserialize(s)).0;
+            }
         }
     }
 
@@ -282,6 +310,94 @@ fn list(cfg: &WpConfig, args: &ListArgs, config_path: &Path) -> Result<()> {
     );
     let mut out = std::io::stdout().lock();
     f.display_items(&items, &mut out)?;
+    Ok(())
+}
+
+/// WP-CLI の option update（entity-command v3.0.6）と同じ流れ。
+fn update(
+    cfg: &WpConfig,
+    key: &str,
+    value: Option<&str>,
+    autoload: Option<&str>,
+    format: Format,
+    config_path: &Path,
+) -> Result<()> {
+    use crate::options::{self, Options};
+    use std::io::Read;
+
+    let raw: Vec<u8> = match value {
+        Some(v) => v.as_bytes().to_vec(),
+        None => {
+            let mut buf = Vec::new();
+            std::io::stdin().read_to_end(&mut buf)?;
+            buf
+        }
+    };
+    let mut value = match format {
+        Format::Json => match options::json_decode(&raw) {
+            Some(v) if v != Value::Null => v,
+            _ => bail!("Invalid JSON: {}", String::from_utf8_lossy(&raw)),
+        },
+        Format::Plaintext => Value::Str(raw),
+    };
+    // on / off / yes / no 以外は指定なしと同じ
+    let autoload = autoload.filter(|a| ["on", "off", "yes", "no"].contains(a));
+
+    let version = wp_version(config_path);
+    let mut conn = db::connect(cfg)?;
+    let mut opts = Options::new(&mut conn, cfg, version)?;
+
+    value = options::sanitize_option(key, value);
+    if ["siteurl", "home", "category_base", "tag_base"].contains(&key) {
+        value = options::untrailingslashit(value);
+    }
+    let old_value = options::sanitize_option(key, opts.get_option(key)?);
+
+    if options::identical(&value, &old_value) {
+        match autoload {
+            None => output::success(&format!("Value passed for '{key}' option is unchanged.")),
+            Some(a) => {
+                let on = a == "on" || a == "yes";
+                let a = match (version.is_some_and(|v| v < (6, 6)), on) {
+                    (true, true) => "yes",
+                    (true, false) => "no",
+                    (false, true) => "on",
+                    (false, false) => "off",
+                };
+                set_autoload(&mut opts, key, a)?;
+            }
+        }
+        return Ok(());
+    }
+    if opts.update_option(key, value, autoload)? {
+        output::success(&format!("Updated '{key}' option."));
+        Ok(())
+    } else {
+        bail!("Could not update option '{key}'.")
+    }
+}
+
+/// WP-CLI の Option_Command::set_autoload と同じ。
+fn set_autoload(opts: &mut crate::options::Options, key: &str, autoload: &str) -> Result<()> {
+    let sql = format!("SELECT autoload FROM {} WHERE option_name = ?", opts.table);
+    let previous: Option<String> = opts.conn.exec_first(sql, (key,))?;
+    let Some(previous) = previous else {
+        bail!("Could not get '{key}' option. Does it exist?");
+    };
+    if previous == autoload {
+        output::success(&format!(
+            "Autoload value passed for '{key}' option is unchanged."
+        ));
+        return Ok(());
+    }
+    let sql = format!(
+        "UPDATE {} SET `autoload` = ? WHERE `option_name` = ?",
+        opts.table
+    );
+    if opts.conn.exec_drop(sql, (autoload, key)).is_err() {
+        bail!("Could not update autoload value for '{key}' option.");
+    }
+    output::success(&format!("Updated autoload value for '{key}' option."));
     Ok(())
 }
 

@@ -360,6 +360,18 @@ fn echo_float(f: f64) -> String {
     }
 }
 
+// ---------------------------------------------------------------- メッセージ
+
+/// WP_CLI::success と同じ。標準出力に "Success: ..." を出す（端末なら Success: を緑にする）。
+pub fn success(msg: &str) {
+    use std::io::IsTerminal;
+    if std::io::stdout().is_terminal() {
+        println!("\x1b[32;1mSuccess:\x1b[0m {msg}");
+    } else {
+        println!("Success: {msg}");
+    }
+}
+
 // ---------------------------------------------------------------- 数値文字列
 
 /// PHP 8 の文字列どうしの <=>。どちらも数値として読める文字列なら数値で、それ以外はバイト順で比べる。

@@ -4,6 +4,7 @@ mod commands;
 mod config;
 mod db;
 mod formatter;
+mod options;
 mod output;
 mod replace;
 mod serialized;

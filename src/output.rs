@@ -146,17 +146,36 @@ fn unmangle(s: &[u8]) -> &[u8] {
 /// PHP が false を返す場合（UTF-8 でない文字列、INF・NAN など）は None。
 pub fn json_encode(v: &Value) -> Option<String> {
     let mut out = String::new();
-    json(v, &mut out)?;
+    json(v, &mut out, false)?;
     Some(out)
 }
 
-fn json(v: &Value, out: &mut String) -> Option<()> {
+/// json_encode($v, JSON_PARTIAL_OUTPUT_ON_ERROR) と同じ。UTF-8 でない文字列は null、
+/// INF と NAN は 0 にして、全体としては失敗しない。
+pub fn json_encode_partial(v: &Value) -> String {
+    let mut out = String::new();
+    json(v, &mut out, true).expect("partial モードでは失敗しない");
+    out
+}
+
+fn json(v: &Value, out: &mut String, partial: bool) -> Option<()> {
     match v {
         Value::Null | Value::Ref { .. } => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Int(i) => out.push_str(&i.to_string()),
-        Value::Float(f) => out.push_str(&json_float(*f)?),
-        Value::Str(s) => json_str(s, out)?,
+        Value::Float(f) => match json_float(*f) {
+            Some(s) => out.push_str(&s),
+            None if partial => out.push('0'),
+            None => return None,
+        },
+        Value::Str(s) => {
+            if json_str(s, out).is_none() {
+                if !partial {
+                    return None;
+                }
+                out.push_str("null");
+            }
+        }
         Value::Array(items) => {
             let is_list = items
                 .iter()
@@ -168,11 +187,11 @@ fn json(v: &Value, out: &mut String) -> Option<()> {
                     if i > 0 {
                         out.push(',');
                     }
-                    json(val, out)?;
+                    json(val, out, partial)?;
                 }
                 out.push(']');
             } else {
-                json_object(items.iter(), out)?;
+                json_object(items.iter(), out, partial)?;
             }
         }
         // json_encode は public なプロパティだけを出す（名前が NUL で始まるものは除く）
@@ -181,15 +200,21 @@ fn json(v: &Value, out: &mut String) -> Option<()> {
                 .iter()
                 .filter(|(k, _)| !matches!(k, Key::Str(s) if s.first() == Some(&0))),
             out,
+            partial,
         )?,
         Value::Custom { .. } => out.push_str("{}"),
         // backed enum かどうかはデータからはわからないので、PHP の pure enum と同じく失敗にする
+        Value::Enum(_) if partial => out.push_str("null"),
         Value::Enum(_) => return None,
     }
     Some(())
 }
 
-fn json_object<'a>(items: impl Iterator<Item = &'a (Key, Value)>, out: &mut String) -> Option<()> {
+fn json_object<'a>(
+    items: impl Iterator<Item = &'a (Key, Value)>,
+    out: &mut String,
+    partial: bool,
+) -> Option<()> {
     out.push('{');
     for (i, (k, val)) in items.enumerate() {
         if i > 0 {
@@ -201,10 +226,17 @@ fn json_object<'a>(items: impl Iterator<Item = &'a (Key, Value)>, out: &mut Stri
                 out.push_str(&n.to_string());
                 out.push('"');
             }
-            Key::Str(s) => json_str(s, out)?,
+            Key::Str(s) => {
+                if json_str(s, out).is_none() {
+                    if !partial {
+                        return None;
+                    }
+                    out.push_str("\"\"");
+                }
+            }
         }
         out.push(':');
-        json(val, out)?;
+        json(val, out, partial)?;
     }
     out.push('}');
     Some(())

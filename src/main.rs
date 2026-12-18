@@ -3,9 +3,11 @@
 mod commands;
 mod config;
 mod db;
+mod formatter;
 mod output;
 mod replace;
 mod serialized;
+mod unicode_tables;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -46,7 +48,7 @@ fn run(cli: &Cli) -> Result<()> {
     };
     let cfg = config::WpConfig::load(&path)?;
     match &cli.command {
-        Command::Option(cmd) => commands::option::run(cmd, &cfg),
+        Command::Option(cmd) => commands::option::run(cmd, &cfg, &path),
         Command::SearchReplace(args) => commands::search_replace::run(args, &cfg, &path),
     }
 }

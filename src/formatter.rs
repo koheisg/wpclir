@@ -5,6 +5,7 @@
 //! - csv: PHP の fputcsv と同じ。先頭が = + - @ タブ CR の値には ' を付ける
 //! - json: 末尾に改行を付けない（WP-CLI と同じ）
 //! - count: 件数だけ。これも改行なし
+//! - yaml: WP-CLI が使う Spyc（wp-cli/mustangostang-spyc 0.6.7）の YAMLDump($v, 2, 0) と同じ
 
 use crate::output;
 use crate::serialized::{Key, Value};
@@ -18,6 +19,7 @@ pub enum Format {
     Csv,
     Json,
     Count,
+    Yaml,
 }
 
 /// 一覧の 1 件。フィールド名と値の組を順に持つ。
@@ -75,24 +77,13 @@ impl Formatter {
         }
         match self.format {
             Format::Count => write!(out, "{}", items.len())?,
+            Format::Yaml => out.write_all(&yaml_dump(&picked(items, &fields)))?,
             Format::Json => {
-                let list = Value::Array(
-                    items
-                        .iter()
-                        .enumerate()
-                        .map(|(i, it)| {
-                            let obj = fields
-                                .iter()
-                                .map(|f| {
-                                    let v = get(it, f).cloned().unwrap_or(Value::Null);
-                                    (Key::Str(f.as_bytes().to_vec()), v)
-                                })
-                                .collect();
-                            (Key::Int(i as i64), Value::Array(obj))
-                        })
-                        .collect(),
-                );
-                write!(out, "{}", output::json_encode_partial(&list))?;
+                write!(
+                    out,
+                    "{}",
+                    output::json_encode_partial(&picked(items, &fields))
+                )?;
             }
             Format::Table | Format::Csv => {
                 let headers: Vec<Vec<u8>> = fields.iter().map(|f| f.as_bytes().to_vec()).collect();
@@ -116,6 +107,9 @@ impl Formatter {
             let v = get(item, field).cloned().unwrap_or(Value::Null);
             if self.format == Format::Json {
                 values.push((Key::Int(values.len() as i64), v));
+            } else if self.format == Format::Yaml {
+                out.write_all(&yaml_dump(&v))?;
+                out.write_all(b"\n")?;
             } else {
                 out.write_all(&output::plaintext(&v))?;
                 out.write_all(b"\n")?;
@@ -134,6 +128,26 @@ impl Formatter {
         }
         Ok(())
     }
+}
+
+/// 各項目から指定のフィールドだけを取り出した、PHP の配列の配列（Utils\pick_fields）。
+fn picked(items: &[Item], fields: &[&String]) -> Value {
+    Value::Array(
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| {
+                let obj = fields
+                    .iter()
+                    .map(|f| {
+                        let v = get(it, f).cloned().unwrap_or(Value::Null);
+                        (Key::Str(f.as_bytes().to_vec()), v)
+                    })
+                    .collect();
+                (Key::Int(i as i64), Value::Array(obj))
+            })
+            .collect(),
+    )
 }
 
 /// 表と CSV のセルの文字列。配列やオブジェクトは JSON、真偽値は true / false にする。
@@ -562,6 +576,222 @@ fn wrap(line: &[u8], w: usize) -> Vec<Vec<u8>> {
     out
 }
 
+// ---------------------------------------------------------------- YAML（Spyc）
+
+/// Spyc の _dumpNode に渡る値。
+enum Node {
+    /// 子を持つ配列の見出し（Spyc の REMPTY）
+    Parent,
+    /// 空の配列
+    Empty,
+    Scalar(Value),
+}
+
+/// Spyc::YAMLDump($v, 2, 0)。インデントは 2、折り返しなし。
+pub fn yaml_dump(v: &Value) -> Vec<u8> {
+    let mut out = b"---\n".to_vec();
+    let skip = matches!(v, Value::Null) || matches!(v, Value::Str(s) if s.is_empty());
+    let arr = as_array(v);
+    if !skip && !arr.is_empty() {
+        yamlize_array(&arr, 0, &mut out);
+    }
+    out
+}
+
+/// PHP の (array) キャスト。スカラーは [値]、オブジェクトはプロパティ（名前は内部表現のまま）。
+fn as_array(v: &Value) -> Vec<(Key, Value)> {
+    match v {
+        Value::Array(items) | Value::Object { props: items, .. } => items.clone(),
+        Value::Null => Vec::new(),
+        Value::Custom { .. } => Vec::new(),
+        Value::Enum(name) => {
+            let case = name
+                .splitn(2, |&c| c == b':')
+                .nth(1)
+                .unwrap_or(b"")
+                .to_vec();
+            vec![(Key::Str(b"name".to_vec()), Value::Str(case))]
+        }
+        other => vec![(Key::Int(0), other.clone())],
+    }
+}
+
+fn is_list(items: &[(Key, Value)]) -> bool {
+    items
+        .iter()
+        .enumerate()
+        .all(|(i, (k, _))| *k == Key::Int(i as i64))
+}
+
+fn yamlize_array(items: &[(Key, Value)], indent: usize, out: &mut Vec<u8>) {
+    let seq = is_list(items);
+    for (k, v) in items {
+        match v {
+            Value::Array(_) | Value::Object { .. } | Value::Custom { .. } | Value::Enum(_) => {
+                let children = as_array(v);
+                if children.is_empty() {
+                    dump_node(k, Node::Empty, indent, seq, out);
+                } else {
+                    dump_node(k, Node::Parent, indent, seq, out);
+                    yamlize_array(&children, indent + 2, out);
+                }
+            }
+            other => dump_node(k, Node::Scalar(other.clone()), indent, seq, out),
+        }
+    }
+}
+
+fn contains(h: &[u8], n: &[u8]) -> bool {
+    h.windows(n.len()).any(|w| w == n)
+}
+
+/// PHP の trim が取る文字
+fn is_trim(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0 | 0x0b)
+}
+
+fn trim(s: &[u8]) -> &[u8] {
+    let start = s.iter().position(|&c| !is_trim(c)).unwrap_or(s.len());
+    let end = s
+        .iter()
+        .rposition(|&c| !is_trim(c))
+        .map_or(start, |i| i + 1);
+    &s[start..end.max(start)]
+}
+
+/// Spyc の _doLiteralBlock
+fn literal_block(v: &[u8], indent: usize) -> Vec<u8> {
+    if v == b"\n" {
+        return b"\\n".to_vec();
+    }
+    if !v.contains(&b'\n') && !v.contains(&b'\'') {
+        return [b"'", v, b"'"].concat();
+    }
+    if !v.contains(&b'\n') && !v.contains(&b'"') {
+        return [b"\"", v, b"\""].concat();
+    }
+    let mut lines: Vec<&[u8]> = v.split(|&c| c == b'\n').collect();
+    let mut out = b"|".to_vec();
+    if matches!(lines[0], b"|" | b"|-" | b">") {
+        out = lines[0].to_vec();
+        lines.remove(0);
+    }
+    let spaces = vec![b' '; indent + 2];
+    for line in lines {
+        let mut line = trim(line);
+        let quoted = |q: u8| !line.is_empty() && line[0] == q && line[line.len() - 1] == q;
+        if quoted(b'"') || quoted(b'\'') {
+            // PHP の substr($line, 1, -1)。1 文字だけのときは空になる
+            line = if line.len() >= 2 {
+                &line[1..line.len() - 1]
+            } else {
+                b""
+            };
+        }
+        out.push(b'\n');
+        out.extend_from_slice(&spaces);
+        out.extend_from_slice(line);
+    }
+    out
+}
+
+/// Spyc が true / false / null と読んでしまう語（ucfirst・大文字・小文字）
+fn is_translation_word(s: &[u8]) -> bool {
+    [
+        "true", "on", "yes", "y", "false", "off", "no", "n", "null", "~",
+    ]
+    .iter()
+    .any(|w| {
+        let lower = w.as_bytes().to_vec();
+        let upper = w.to_ascii_uppercase().into_bytes();
+        let mut first = lower.clone();
+        first[0] = first[0].to_ascii_uppercase();
+        s == lower || s == upper || s == first
+    })
+}
+
+fn dump_node(key: &Key, node: Node, indent: usize, seq: bool, out: &mut Vec<u8>) {
+    // None は PHP の null（"key:" のように値なしで出る）
+    let value: Option<Vec<u8>> = match node {
+        Node::Parent => None,
+        Node::Empty => Some(b"[ ]".to_vec()),
+        Node::Scalar(Value::Null) => Some(b"null".to_vec()),
+        Node::Scalar(Value::Bool(b)) => Some(if b {
+            b"true".to_vec()
+        } else {
+            b"false".to_vec()
+        }),
+        Node::Scalar(Value::Str(s)) => {
+            let special = [
+                &b"\n"[..],
+                b": ",
+                b"- ",
+                b"*",
+                b"#",
+                b"<",
+                b">",
+                b"%",
+                b"  ",
+                b"[",
+                b"]",
+                b"{",
+                b"}",
+                b"&",
+                b"'",
+            ]
+            .iter()
+            .any(|n| contains(&s, n))
+                || s.first() == Some(&b'!')
+                || s.last() == Some(&b':');
+            let mut v = if special {
+                literal_block(&s, indent)
+            } else if output::php_numeric(&s).is_some() {
+                [b"\"", s.as_slice(), b"\""].concat()
+            } else {
+                s
+            };
+            if v.is_empty() {
+                v = b"\"\"".to_vec();
+            }
+            if is_translation_word(&v) {
+                v = literal_block(&v, indent);
+            }
+            if trim(&v) != v.as_slice() {
+                v = literal_block(&v, indent);
+            }
+            Some(v)
+        }
+        // 数値はそのまま文字列にする（小数は PHP の echo と同じ）
+        Node::Scalar(other) => Some(output::plaintext(&other)),
+    };
+    let spaces = vec![b' '; indent];
+    let mut line = spaces;
+    if seq {
+        line.extend_from_slice(b"- ");
+        line.extend_from_slice(value.as_deref().unwrap_or(b""));
+    } else {
+        let k = match key {
+            Key::Int(i) => i.to_string().into_bytes(),
+            Key::Str(s) => s.clone(),
+        };
+        if k.contains(&b':') || k.contains(&b'#') {
+            line.push(b'"');
+            line.extend_from_slice(&k);
+            line.push(b'"');
+        } else {
+            line.extend_from_slice(&k);
+        }
+        line.extend_from_slice(b": ");
+        line.extend_from_slice(value.as_deref().unwrap_or(b""));
+        // PHP の rtrim
+        while line.last().is_some_and(|&c| is_trim(c)) {
+            line.pop();
+        }
+    }
+    line.push(b'\n');
+    out.extend_from_slice(&line);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,5 +855,69 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "a,b\n\"has space\",\"say \"\"hi\"\"\"\n'=SUM(1),\"back\\\"slash\"\n"
         );
+    }
+
+    fn yaml(v: Value) -> String {
+        String::from_utf8(yaml_dump(&v)).unwrap()
+    }
+    fn s(v: &str) -> Value {
+        Value::Str(v.as_bytes().to_vec())
+    }
+    fn map(pairs: &[(&str, Value)]) -> Value {
+        Value::Array(
+            pairs
+                .iter()
+                .map(|(k, v)| (Key::Str(k.as_bytes().to_vec()), v.clone()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn yaml_items() {
+        let items = Value::Array(vec![
+            (
+                Key::Int(0),
+                map(&[
+                    ("option_name", s("siteurl")),
+                    ("option_value", s("http://example.com")),
+                ]),
+            ),
+            (
+                Key::Int(1),
+                map(&[("option_name", s("num")), ("option_value", s("10"))]),
+            ),
+        ]);
+        assert_eq!(
+            yaml(items),
+            "---\n- \n  option_name: siteurl\n  option_value: http://example.com\n- \n  option_name: num\n  option_value: \"10\"\n"
+        );
+    }
+
+    #[test]
+    fn yaml_quoting_rules() {
+        let v = map(&[
+            ("a", s("yes")),
+            ("b", s("")),
+            ("c", s("x: y")),
+            ("d", s("it's")),
+            ("e", s(" x")),
+            ("f", s("l1\nl2")),
+            ("g", Value::Array(vec![])),
+            ("h", Value::Bool(true)),
+            ("i", Value::Null),
+            ("j:k", s("v")),
+            ("l", Value::Float(0.1 + 0.2)),
+        ]);
+        assert_eq!(
+            yaml(v),
+            "---\na: 'yes'\nb: \"\"\nc: 'x: y'\nd: \"it's\"\ne: ' x'\nf: |\n  l1\n  l2\ng: [ ]\nh: true\ni: null\n\"j:k\": v\nl: 0.3\n"
+        );
+    }
+
+    #[test]
+    fn yaml_scalar_and_empty() {
+        assert_eq!(yaml(s("x")), "---\n- x\n");
+        assert_eq!(yaml(s("")), "---\n");
+        assert_eq!(yaml(Value::Null), "---\n");
     }
 }

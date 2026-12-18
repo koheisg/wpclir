@@ -46,9 +46,12 @@ pub struct ListArgs {
     /// 出すフィールド（カンマ区切り。option_name, option_value, autoload, size_bytes）
     #[arg(long, value_name = "FIELDS")]
     fields: Option<String>,
-    /// 出力形式
-    #[arg(long, value_enum, default_value_t = formatter::Format::Table)]
-    format: formatter::Format,
+    /// 出力形式（total_bytes は当てはまるオプションの合計バイト数）
+    #[arg(long, value_enum, default_value_t = ListFormat::Table)]
+    format: ListFormat,
+    /// シリアライズされた値をほどいて出す
+    #[arg(long)]
+    unserialize: bool,
     /// 並べ替えるフィールド
     #[arg(long, value_enum, default_value_t = OrderBy::OptionId)]
     orderby: OrderBy,
@@ -66,6 +69,17 @@ enum OrderBy {
     OptionName,
     #[value(name = "option_value")]
     OptionValue,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum ListFormat {
+    Table,
+    Json,
+    Csv,
+    Count,
+    Yaml,
+    #[value(name = "total_bytes")]
+    TotalBytes,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,9 +197,19 @@ fn list(cfg: &WpConfig, args: &ListArgs, config_path: &Path) -> Result<()> {
     }
 
     let mut conn = db::connect(cfg)?;
+    let table = db::table(cfg, "options")?;
+    if args.format == ListFormat::TotalBytes {
+        // 当てはまる行がなければ NULL になり、WP-CLI と同じく空行を出す
+        let sql = format!("SELECT SUM(LENGTH(option_value)) FROM {table} {where_sql}");
+        let total: Option<Option<u64>> = conn.exec_first(sql, params)?;
+        println!(
+            "{}",
+            total.flatten().map(|n| n.to_string()).unwrap_or_default()
+        );
+        return Ok(());
+    }
     let sql = format!(
-        "SELECT `option_name`,`option_value`,`autoload`,LENGTH(option_value) AS `size_bytes` FROM {} {where_sql}",
-        db::table(cfg, "options")?
+        "SELECT `option_name`,`option_value`,`autoload`,LENGTH(option_value) AS `size_bytes` FROM {table} {where_sql}"
     );
     type Row = (Vec<u8>, Vec<u8>, Vec<u8>, Option<u64>);
     let rows: Vec<Row> = conn.exec(sql, params)?;
@@ -222,7 +246,7 @@ fn list(cfg: &WpConfig, args: &ListArgs, config_path: &Path) -> Result<()> {
             _ => Vec::new(),
         };
         items.sort_by(|a, b| {
-            let ord = php_compare(&key(a), &key(b));
+            let ord = output::php_compare(&key(a), &key(b));
             if args.order == Order::Asc {
                 ord
             } else {
@@ -231,8 +255,27 @@ fn list(cfg: &WpConfig, args: &ListArgs, config_path: &Path) -> Result<()> {
         });
     }
 
+    if args.unserialize {
+        for item in &mut items {
+            let v = &mut item[1].1;
+            // PHP の empty() と同じく、空文字列と "0" はそのまま
+            if let Value::Str(s) = v
+                && !s.is_empty() && s.as_slice() != b"0" {
+                    *v = serialized::resolve_refs(&serialized::maybe_unserialize(s)).0;
+                }
+        }
+    }
+
+    let format = match args.format {
+        ListFormat::Table => formatter::Format::Table,
+        ListFormat::Json => formatter::Format::Json,
+        ListFormat::Csv => formatter::Format::Csv,
+        ListFormat::Count => formatter::Format::Count,
+        ListFormat::Yaml => formatter::Format::Yaml,
+        ListFormat::TotalBytes => unreachable!("上で処理済み"),
+    };
     let f = Formatter::new(
-        args.format,
+        format,
         args.fields.as_deref(),
         &["option_name", "option_value"],
         args.field.clone(),
@@ -240,68 +283,6 @@ fn list(cfg: &WpConfig, args: &ListArgs, config_path: &Path) -> Result<()> {
     let mut out = std::io::stdout().lock();
     f.display_items(&items, &mut out)?;
     Ok(())
-}
-
-/// PHP 8 の文字列どうしの <=>。どちらも数値として読める文字列なら数値で、それ以外はバイト順で比べる。
-fn php_compare(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-    match (php_numeric(a), php_numeric(b)) {
-        (Some(Num::Int(x)), Some(Num::Int(y))) => x.cmp(&y),
-        (Some(x), Some(y)) => x
-            .as_f64()
-            .partial_cmp(&y.as_f64())
-            .unwrap_or(std::cmp::Ordering::Equal),
-        _ => a.cmp(b),
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Num {
-    Int(i64),
-    Float(f64),
-}
-
-impl Num {
-    fn as_f64(self) -> f64 {
-        match self {
-            Num::Int(i) => i as f64,
-            Num::Float(f) => f,
-        }
-    }
-}
-
-/// PHP の数値文字列（前後の空白を許す。"1e3" や ".5" も数値）。
-fn php_numeric(s: &[u8]) -> Option<Num> {
-    let s = std::str::from_utf8(s).ok()?;
-    let t = s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
-    let body = t.strip_prefix(['+', '-']).unwrap_or(t);
-    let (mant, exp) = match body.find(['e', 'E']) {
-        Some(i) => (&body[..i], Some(&body[i + 1..])),
-        None => (body, None),
-    };
-    let (int_part, frac) = match mant.split_once('.') {
-        Some((a, b)) => (a, Some(b)),
-        None => (mant, None),
-    };
-    let digits = |x: &str| x.bytes().all(|c| c.is_ascii_digit());
-    if !digits(int_part)
-        || !frac.is_none_or(digits)
-        || (int_part.is_empty() && frac.is_none_or(str::is_empty))
-    {
-        return None;
-    }
-    if let Some(e) = exp {
-        let e = e.strip_prefix(['+', '-']).unwrap_or(e);
-        if e.is_empty() || !digits(e) {
-            return None;
-        }
-    }
-    if frac.is_none()
-        && exp.is_none()
-        && let Ok(i) = t.parse::<i64>()
-    {
-        return Some(Num::Int(i));
-    }
-    t.parse::<f64>().ok().map(Num::Float)
 }
 
 #[cfg(test)]
@@ -317,10 +298,10 @@ mod tests {
 
     #[test]
     fn php8_string_compare() {
-        assert_eq!(php_compare(b"10", b"9"), Greater);
-        assert_eq!(php_compare(b"1e3", b"999"), Greater);
-        assert_eq!(php_compare(b" 5", b"5"), Equal);
-        assert_eq!(php_compare(b"abc", b"abd"), Less);
-        assert_eq!(php_compare(b"10", b"9a"), Less);
+        assert_eq!(output::php_compare(b"10", b"9"), Greater);
+        assert_eq!(output::php_compare(b"1e3", b"999"), Greater);
+        assert_eq!(output::php_compare(b" 5", b"5"), Equal);
+        assert_eq!(output::php_compare(b"abc", b"abd"), Less);
+        assert_eq!(output::php_compare(b"10", b"9a"), Less);
     }
 }

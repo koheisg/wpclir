@@ -360,6 +360,70 @@ fn echo_float(f: f64) -> String {
     }
 }
 
+// ---------------------------------------------------------------- 数値文字列
+
+/// PHP 8 の文字列どうしの <=>。どちらも数値として読める文字列なら数値で、それ以外はバイト順で比べる。
+pub fn php_compare(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    match (php_numeric(a), php_numeric(b)) {
+        (Some(Num::Int(x)), Some(Num::Int(y))) => x.cmp(&y),
+        (Some(x), Some(y)) => x
+            .as_f64()
+            .partial_cmp(&y.as_f64())
+            .unwrap_or(std::cmp::Ordering::Equal),
+        _ => a.cmp(b),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Num {
+    Int(i64),
+    Float(f64),
+}
+
+impl Num {
+    pub fn as_f64(self) -> f64 {
+        match self {
+            Num::Int(i) => i as f64,
+            Num::Float(f) => f,
+        }
+    }
+}
+
+/// PHP の数値文字列（前後の空白を許す。"1e3" や ".5" も数値）。
+pub fn php_numeric(s: &[u8]) -> Option<Num> {
+    let s = std::str::from_utf8(s).ok()?;
+    let t = s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
+    let body = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let (mant, exp) = match body.find(['e', 'E']) {
+        Some(i) => (&body[..i], Some(&body[i + 1..])),
+        None => (body, None),
+    };
+    let (int_part, frac) = match mant.split_once('.') {
+        Some((a, b)) => (a, Some(b)),
+        None => (mant, None),
+    };
+    let digits = |x: &str| x.bytes().all(|c| c.is_ascii_digit());
+    if !digits(int_part)
+        || !frac.is_none_or(digits)
+        || (int_part.is_empty() && frac.is_none_or(str::is_empty))
+    {
+        return None;
+    }
+    if let Some(e) = exp {
+        let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+        if e.is_empty() || !digits(e) {
+            return None;
+        }
+    }
+    if frac.is_none()
+        && exp.is_none()
+        && let Ok(i) = t.parse::<i64>()
+    {
+        return Some(Num::Int(i));
+    }
+    t.parse::<f64>().ok().map(Num::Float)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

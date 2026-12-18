@@ -7,6 +7,7 @@ mod formatter;
 mod options;
 mod output;
 mod replace;
+mod sanitize;
 mod serialized;
 mod unicode_tables;
 

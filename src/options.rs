@@ -21,6 +21,8 @@ pub struct Options<'a> {
     pub conn: &'a mut Conn,
     pub table: String,
     pub version: WpVersion,
+    /// option_value 列の文字コードと長さ（sanitize_option で使う。最初に要ったときに調べる）
+    pub column_info: Option<crate::sanitize::ColumnInfo>,
 }
 
 /// 名前が変わったオプション（WordPress 5.5）
@@ -88,17 +90,13 @@ pub fn identical(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// sanitize_option。いまは何も変えない（オプションごとの規則は次のステップで移す）。
-pub fn sanitize_option(_option: &str, value: Value) -> Value {
-    value
-}
-
 impl Options<'_> {
     pub fn new<'a>(conn: &'a mut Conn, cfg: &WpConfig, version: WpVersion) -> Result<Options<'a>> {
         Ok(Options {
             conn,
             table: db::table(cfg, "options")?,
             version,
+            column_info: None,
         })
     }
 
@@ -180,7 +178,7 @@ impl Options<'_> {
         if let Some(new) = renamed(&option) {
             return self.update_option(new, value, autoload);
         }
-        let value = sanitize_option(&option, value);
+        let value = self.sanitize_option(&option, value)?;
         let old_value = self.get_option(&option)?;
 
         if identical(&value, &old_value)
@@ -249,7 +247,7 @@ impl Options<'_> {
 
     /// add_option。update_option から、オプションがまだないときに呼ばれる。
     fn add_option(&mut self, option: &str, value: Value, autoload: Option<&str>) -> Result<bool> {
-        let value = sanitize_option(option, value);
+        let value = self.sanitize_option(option, value)?;
         let serialized_value = maybe_serialize(&value);
         let autoload = if at_least(self.version, (6, 6)) {
             self.determine_autoload(&serialized_value, autoload)

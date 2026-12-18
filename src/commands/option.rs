@@ -22,6 +22,8 @@ pub enum OptionCmd {
     /// オプションを一覧する（既定では transient を除く）
     List(ListArgs),
     /// オプションの値を更新する（なければ追加する）
+    // WP-CLI と同じく "-5" のような負の数は値として受け取る
+    #[command(allow_negative_numbers = true)]
     Update {
         /// オプション名
         key: String,
@@ -347,11 +349,12 @@ fn update(
     let mut conn = db::connect(cfg)?;
     let mut opts = Options::new(&mut conn, cfg, version)?;
 
-    value = options::sanitize_option(key, value);
+    value = opts.sanitize_option(key, value)?;
     if ["siteurl", "home", "category_base", "tag_base"].contains(&key) {
         value = options::untrailingslashit(value);
     }
-    let old_value = options::sanitize_option(key, opts.get_option(key)?);
+    let old_value = opts.get_option(key)?;
+    let old_value = opts.sanitize_option(key, old_value)?;
 
     if options::identical(&value, &old_value) {
         match autoload {

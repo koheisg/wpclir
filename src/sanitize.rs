@@ -1,0 +1,707 @@
+//! sanitize_option（wp-includes/formatting.php、WordPress 7.2.0）を PHP なしで移したもの。
+//!
+//! オプションごとの規則と、そこで使う PHP の型変換（(int)、(string)、trim、explode など）を
+//! PHP 8 と同じ結果になるように書いている。フィルター（sanitize_option_{$option}）は動かない。
+//!
+//! PHP が TypeError で止まる入力（配列を explode に渡すなど）は、WP-CLI では PHP の
+//! Fatal error になる。wpr では同じ文言の Error にする。
+
+use crate::options::Options;
+use crate::output;
+use crate::serialized::{Key, Value};
+use anyhow::{Result, bail};
+use mysql::prelude::Queryable;
+
+// ---------------------------------------------------------------- PHP の型変換
+
+/// PHP の型名（TypeError の文言に使う）
+fn type_name(v: &Value) -> String {
+    match v {
+        Value::Null => "null".into(),
+        Value::Bool(_) => "bool".into(),
+        Value::Int(_) => "int".into(),
+        Value::Float(_) => "float".into(),
+        Value::Str(_) => "string".into(),
+        Value::Array(_) => "array".into(),
+        Value::Object { class, .. } | Value::Custom { class, .. } => {
+            String::from_utf8_lossy(class).into_owned()
+        }
+        Value::Enum(e) => {
+            let e = String::from_utf8_lossy(e);
+            e.split(':').next().unwrap_or_default().to_string()
+        }
+        Value::Ref { .. } => "mixed".into(),
+    }
+}
+
+/// 文字列を受け取る組み込み関数に渡したときの変換（strict_types なし）。
+/// null は "" になり（PHP 8.1 からは非推奨の警告つき）、配列とオブジェクトは TypeError。
+fn string_arg(func: &str, arg: &str, v: &Value) -> Result<Vec<u8>> {
+    match v {
+        Value::Null => Ok(Vec::new()),
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_) => {
+            Ok(output::plaintext(v))
+        }
+        other => bail!(
+            "Uncaught TypeError: {func}(): {arg} must be of type string, {} given",
+            type_name(other)
+        ),
+    }
+}
+
+/// (string) $value。配列は "Array"（警告つき）、オブジェクトは変換できずに Error。
+fn to_string(v: &Value) -> Result<Vec<u8>> {
+    match v {
+        Value::Array(_) => Ok(b"Array".to_vec()),
+        Value::Object { class, .. } | Value::Custom { class, .. } => bail!(
+            "Uncaught Error: Object of class {} could not be converted to string",
+            String::from_utf8_lossy(class)
+        ),
+        Value::Enum(_) | Value::Ref { .. } => bail!(
+            "Uncaught Error: Object of class {} could not be converted to string",
+            type_name(v)
+        ),
+        other => Ok(output::plaintext(other)),
+    }
+}
+
+/// 小数から整数への (int)（PHP 8 の 64 ビット版）。範囲外は 2^64 で割った余りになる。
+fn float_to_int(d: f64) -> i64 {
+    if !d.is_finite() {
+        return 0;
+    }
+    // ZEND_DOUBLE_FITS_LONG
+    if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&d) {
+        return d as i64;
+    }
+    let two_pow_64 = 18_446_744_073_709_551_616.0_f64;
+    let mut dmod = d % two_pow_64;
+    if dmod < 0.0 {
+        // -2^63 はそのまま表せる
+        if dmod == -9_223_372_036_854_775_808.0 {
+            return i64::MIN;
+        }
+        dmod += two_pow_64;
+    }
+    if dmod >= 9_223_372_036_854_775_808.0 {
+        dmod -= two_pow_64;
+    }
+    dmod as i64
+}
+
+/// 文字列から整数への (int)。先頭の空白を飛ばし、読めるところまで数として読む。
+/// 整数の形なら範囲外は端に寄せ、小数や指数の形なら小数として読んでから端に寄せる（無限大は 0）。
+fn str_to_int(s: &[u8]) -> i64 {
+    let mut i = 0;
+    while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+        i += 1;
+    }
+    let start = i;
+    if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
+        i += 1;
+    }
+    let digits_start = i;
+    while i < s.len() && s[i].is_ascii_digit() {
+        i += 1;
+    }
+    let int_digits = i - digits_start;
+    let mut is_float = false;
+    let mut end = i;
+    if i < s.len() && s[i] == b'.' {
+        let mut j = i + 1;
+        while j < s.len() && s[j].is_ascii_digit() {
+            j += 1;
+        }
+        if int_digits > 0 || j > i + 1 {
+            is_float = true;
+            i = j;
+            end = j;
+        }
+    }
+    if int_digits == 0 && !is_float {
+        return 0;
+    }
+    if i < s.len() && (s[i] == b'e' || s[i] == b'E') {
+        let mut j = i + 1;
+        if j < s.len() && (s[j] == b'+' || s[j] == b'-') {
+            j += 1;
+        }
+        let exp_start = j;
+        while j < s.len() && s[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > exp_start {
+            is_float = true;
+            end = j;
+        }
+    }
+    let text = std::str::from_utf8(&s[start..end]).unwrap_or("0");
+    if !is_float {
+        return match text.parse::<i64>() {
+            Ok(n) => n,
+            Err(_) if text.starts_with('-') => i64::MIN,
+            Err(_) => i64::MAX,
+        };
+    }
+    let d: f64 = text.parse().unwrap_or(0.0);
+    // zend_dval_to_lval_cap
+    if !d.is_finite() {
+        0
+    } else if d >= 9_223_372_036_854_775_808.0 {
+        i64::MAX
+    } else if d < -9_223_372_036_854_775_808.0 {
+        i64::MIN
+    } else {
+        d as i64
+    }
+}
+
+/// (int) $value
+fn to_int(v: &Value) -> i64 {
+    match v {
+        Value::Null => 0,
+        Value::Bool(b) => *b as i64,
+        Value::Int(i) => *i,
+        Value::Float(f) => float_to_int(*f),
+        Value::Str(s) => str_to_int(s),
+        Value::Array(a) => !a.is_empty() as i64,
+        // オブジェクトは 1（警告つき）
+        _ => 1,
+    }
+}
+
+/// abs() に整数を渡したとき。PHP_INT_MIN だけは小数になる。
+fn abs_int(i: i64) -> Value {
+    match i.checked_abs() {
+        Some(a) => Value::Int(a),
+        None => Value::Float(-(i as f64)),
+    }
+}
+
+/// is_numeric
+fn is_numeric(v: &Value) -> bool {
+    match v {
+        Value::Int(_) | Value::Float(_) => true,
+        Value::Str(s) => output::php_numeric(s).is_some(),
+        _ => false,
+    }
+}
+
+/// trim の既定の文字（" \t\n\r\0\x0B"）
+fn trim_bytes(s: &[u8]) -> Vec<u8> {
+    crate::serialized::php_trim(s).to_vec()
+}
+
+/// array_filter( array_map( 'trim', $value ) ) を値だけの並びで返す（キーは使わないので捨てる）。
+/// array_filter は "" と "0" を落とす。
+fn trim_filter(items: &[(Key, Value)]) -> Result<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    for (_, v) in items {
+        let t = trim_bytes(&string_arg("trim", "Argument #1 ($string)", v)?);
+        if !(t.is_empty() || t == b"0") {
+            out.push(t);
+        }
+    }
+    Ok(out)
+}
+
+/// explode( $sep, $value ) を、配列の要素の形で返す。
+fn explode(sep: u8, v: &Value) -> Result<Vec<(Key, Value)>> {
+    let s = string_arg("explode", "Argument #2 ($string)", v)?;
+    Ok(s.split(|&c| c == sep)
+        .enumerate()
+        .map(|(i, part)| (Key::Int(i as i64), Value::Str(part.to_vec())))
+        .collect())
+}
+
+fn list(items: Vec<Vec<u8>>) -> Value {
+    Value::Array(
+        items
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| (Key::Int(i as i64), Value::Str(s)))
+            .collect(),
+    )
+}
+
+fn join(items: &[Vec<u8>], sep: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, s) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(sep);
+        }
+        out.extend_from_slice(s);
+    }
+    out
+}
+
+// ---------------------------------------------------------------- 列の文字コード
+
+/// wpdb::strip_invalid_text の UTF-8 の正規表現と同じ。正しい並びだけを残し、それ以外は 1 バイトずつ捨てる。
+/// utf8（utf8mb3）では 4 バイトの文字（絵文字など）も捨てる。
+pub fn strip_invalid_utf8(s: &[u8], mb4: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    let cont = |b: Option<&u8>, lo: u8, hi: u8| b.is_some_and(|&b| (lo..=hi).contains(&b));
+    while i < s.len() {
+        let b = s[i];
+        let n = match b {
+            0x00..=0x7f => 1,
+            0xc2..=0xdf if cont(s.get(i + 1), 0x80, 0xbf) => 2,
+            0xe0 if cont(s.get(i + 1), 0xa0, 0xbf) && cont(s.get(i + 2), 0x80, 0xbf) => 3,
+            0xe1..=0xec | 0xee | 0xef
+                if cont(s.get(i + 1), 0x80, 0xbf) && cont(s.get(i + 2), 0x80, 0xbf) =>
+            {
+                3
+            }
+            0xed if cont(s.get(i + 1), 0x80, 0x9f) && cont(s.get(i + 2), 0x80, 0xbf) => 3,
+            0xf0 if mb4
+                && cont(s.get(i + 1), 0x90, 0xbf)
+                && cont(s.get(i + 2), 0x80, 0xbf)
+                && cont(s.get(i + 3), 0x80, 0xbf) =>
+            {
+                4
+            }
+            0xf1..=0xf3
+                if mb4
+                    && cont(s.get(i + 1), 0x80, 0xbf)
+                    && cont(s.get(i + 2), 0x80, 0xbf)
+                    && cont(s.get(i + 3), 0x80, 0xbf) =>
+            {
+                4
+            }
+            0xf4 if mb4
+                && cont(s.get(i + 1), 0x80, 0x8f)
+                && cont(s.get(i + 2), 0x80, 0xbf)
+                && cont(s.get(i + 3), 0x80, 0xbf) =>
+            {
+                4
+            }
+            _ => 0,
+        };
+        if n == 0 {
+            i += 1;
+        } else {
+            out.extend_from_slice(&s[i..i + n]);
+            i += n;
+        }
+    }
+    out
+}
+
+/// 列の長さ（wpdb::get_col_length）。true なら長さはバイト数、false なら文字数。
+fn col_length(col_type: &str) -> Option<(bool, u64)> {
+    let (ty, rest) = match col_type.split_once('(') {
+        Some((t, r)) => (t, Some(r)),
+        None => (col_type, None),
+    };
+    // (int) trim( '191)', ')' )。"10) unsigned" のような形は数字の部分だけ読む
+    let len = || {
+        rest.map(|r| str_to_int(r.trim_matches(')').as_bytes()).max(0) as u64)
+            .unwrap_or(0)
+    };
+    match ty.to_ascii_lowercase().as_str() {
+        "char" | "varchar" => Some((false, len())),
+        "binary" | "varbinary" => Some((true, len())),
+        "tinyblob" | "tinytext" => Some((true, 255)),
+        "blob" | "text" => Some((true, 65_535)),
+        "mediumblob" | "mediumtext" => Some((true, 16_777_215)),
+        "longblob" | "longtext" => Some((true, 4_294_967_295)),
+        _ => None,
+    }
+}
+
+/// SHOW FULL COLUMNS で調べた options テーブルの情報
+#[derive(Clone)]
+pub struct ColumnInfo {
+    /// option_value の文字コード（文字列の列でなければ None）
+    charset: Option<String>,
+    length: Option<(bool, u64)>,
+}
+
+/// strip_invalid_text_for_column がうまくいかなかったとき（WP_Error）
+struct WpError(String);
+
+impl Options<'_> {
+    /// wpdb::get_col_charset と get_col_length を options.option_value について調べる。
+    fn option_value_column(&mut self) -> Result<Result<ColumnInfo, WpError>> {
+        if let Some(info) = &self.column_info {
+            return Ok(Ok(info.clone()));
+        }
+        let rows: Vec<mysql::Row> = match self
+            .conn
+            .query(format!("SHOW FULL COLUMNS FROM {}", self.table))
+        {
+            Ok(rows) if !rows.is_empty() => rows,
+            _ => {
+                return Ok(Err(WpError("Could not retrieve table charset.".into())));
+            }
+        };
+        let text = |row: &mysql::Row, name: &str| -> Option<String> {
+            row.get_opt::<Option<String>, _>(name)
+                .and_then(|r| r.ok())
+                .flatten()
+        };
+        let mut charsets: Vec<String> = Vec::new();
+        let mut binary = false;
+        let mut column: Option<(Option<String>, String)> = None;
+        for row in &rows {
+            let field = text(row, "Field").unwrap_or_default();
+            let collation = text(row, "Collation").filter(|c| !c.is_empty());
+            let ty = text(row, "Type").unwrap_or_default();
+            if let Some(c) = &collation {
+                let cs = c.split('_').next().unwrap_or_default().to_ascii_lowercase();
+                if !charsets.contains(&cs) {
+                    charsets.push(cs);
+                }
+            }
+            let base = ty
+                .split('(')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            if [
+                "BINARY",
+                "VARBINARY",
+                "TINYBLOB",
+                "MEDIUMBLOB",
+                "BLOB",
+                "LONGBLOB",
+            ]
+            .contains(&base.as_str())
+            {
+                binary = true;
+            }
+            if field.eq_ignore_ascii_case("option_value") {
+                column = Some((collation, ty));
+            }
+        }
+        // テーブルの文字コード（列がないときに使う）
+        let table_charset = if binary {
+            Some("binary".to_string())
+        } else {
+            table_charset(charsets)
+        };
+        let info = match column {
+            None => ColumnInfo {
+                charset: table_charset,
+                length: None,
+            },
+            Some((collation, ty)) => ColumnInfo {
+                charset: collation.map(|c| c.split('_').next().unwrap_or_default().to_string()),
+                length: col_length(&ty),
+            },
+        };
+        self.column_info = Some(info.clone());
+        Ok(Ok(info))
+    }
+
+    /// wpdb::strip_invalid_text_for_column( $wpdb->options, 'option_value', $value )
+    fn strip_invalid_text(&mut self, value: Value) -> Result<Result<Value, WpError>> {
+        let Value::Str(s) = value else {
+            return Ok(Ok(value));
+        };
+        let info = match self.option_value_column()? {
+            Ok(info) => info,
+            Err(e) => return Ok(Err(e)),
+        };
+        let Some(charset) = info.charset else {
+            return Ok(Ok(Value::Str(s)));
+        };
+        let mut s = s;
+        let (by_byte, length) = match info.length {
+            Some((by_byte, len)) => (by_byte, Some(len)),
+            None => (false, None),
+        };
+        let ascii = s.is_ascii();
+        if charset == "latin1" || ascii || by_byte {
+            if let Some(len) = length
+                && s.len() as u64 > len
+            {
+                s.truncate(len as usize);
+            }
+            if charset == "latin1" || ascii {
+                return Ok(Ok(Value::Str(s)));
+            }
+        }
+        if ["utf8", "utf8mb3", "utf8mb4"].contains(&charset.as_str()) {
+            let mut s = strip_invalid_utf8(&s, charset == "utf8mb4");
+            if let Some(len) = length {
+                // mb_strlen / mb_substr（ここでは正しい UTF-8 なので文字の数で数える）
+                let text = String::from_utf8_lossy(&s).into_owned();
+                if text.chars().count() as u64 > len {
+                    s = text
+                        .chars()
+                        .take(len as usize)
+                        .collect::<String>()
+                        .into_bytes();
+                }
+            }
+            return Ok(Ok(Value::Str(s)));
+        }
+        // ほかの文字コードは DB に変換させる
+        if !charset
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Ok(Err(WpError("Could not strip invalid text.".into())));
+        }
+        let conn_charset: Option<String> =
+            self.conn.query_first("SELECT @@character_set_connection")?;
+        let conn_charset = conn_charset
+            .filter(|c| c.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or_else(|| "utf8mb4".into());
+        let convert_as = if by_byte { "binary" } else { charset.as_str() };
+        let sql = match length {
+            Some(len) => format!(
+                "SELECT CONVERT( LEFT( CONVERT( ? USING {convert_as} ), {len} ) USING {conn_charset} ) AS x_option_value"
+            ),
+            None if convert_as != "binary" => format!(
+                "SELECT CONVERT( CONVERT( ? USING {convert_as} ) USING {conn_charset} ) AS x_option_value"
+            ),
+            // 何も問い合わせずに "SELECT " だけを送って失敗する（WordPress と同じ）
+            None => return Ok(Err(WpError("Could not strip invalid text.".into()))),
+        };
+        let row: Option<Option<Vec<u8>>> = match self.conn.exec_first(sql, (s.clone(),)) {
+            Ok(row) => row,
+            Err(_) => return Ok(Err(WpError("Could not strip invalid text.".into()))),
+        };
+        Ok(match row {
+            Some(Some(v)) => Ok(Value::Str(v)),
+            // 結果が NULL のときは元の値のまま（isset が false）
+            Some(None) => Ok(Value::Str(s)),
+            None => Err(WpError("Could not strip invalid text.".into())),
+        })
+    }
+
+    /// sanitize_option( $option, $value )
+    pub fn sanitize_option(&mut self, option: &str, value: Value) -> Result<Value> {
+        let mut error: Option<String> = None;
+        let value = match option {
+            "thumbnail_size_w"
+            | "thumbnail_size_h"
+            | "medium_size_w"
+            | "medium_size_h"
+            | "medium_large_size_w"
+            | "medium_large_size_h"
+            | "large_size_w"
+            | "large_size_h"
+            | "mailserver_port"
+            | "comment_max_links"
+            | "page_on_front"
+            | "page_for_posts"
+            | "rss_excerpt_length"
+            | "default_category"
+            | "default_email_category"
+            | "default_link_category"
+            | "close_comments_days_old"
+            | "comments_per_page"
+            | "thread_comments_depth"
+            | "users_can_register"
+            | "start_of_week"
+            | "site_icon"
+            | "fileupload_maxk" => abs_int(to_int(&value)),
+
+            "posts_per_page" | "posts_per_rss" => match to_int(&value) {
+                0 => Value::Int(1),
+                n if n < -1 => abs_int(n),
+                n => Value::Int(n),
+            },
+
+            "default_ping_status" | "default_comment_status" => {
+                if to_string(&value)? == b"0" || value == Value::Str(Vec::new()) {
+                    Value::Str(b"closed".to_vec())
+                } else {
+                    value
+                }
+            }
+
+            "blog_charset" => match value {
+                Value::Str(s) => Value::Str(
+                    s.into_iter()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
+                        .collect(),
+                ),
+                _ => Value::Str(Vec::new()),
+            },
+
+            "blog_public" => match value {
+                Value::Null => Value::Int(1),
+                v => Value::Int(to_int(&v)),
+            },
+
+            "gmt_offset" => {
+                if is_numeric(&value) {
+                    Value::Str(
+                        to_string(&value)?
+                            .into_iter()
+                            .filter(|c| c.is_ascii_digit() || matches!(c, b':' | b'.' | b'-'))
+                            .collect(),
+                    )
+                } else {
+                    Value::Str(Vec::new())
+                }
+            }
+
+            "illegal_names" => match self.strip_invalid_text(value)? {
+                Err(e) => {
+                    error = Some(e.0);
+                    Value::Null
+                }
+                Ok(v) => {
+                    let items = match v {
+                        Value::Array(items) => items,
+                        other => explode(b' ', &other)?,
+                    };
+                    let names = trim_filter(&items)?;
+                    if names.is_empty() {
+                        Value::Str(Vec::new())
+                    } else {
+                        list(names)
+                    }
+                }
+            },
+
+            "limited_email_domains" | "banned_email_domains" => {
+                match self.strip_invalid_text(value)? {
+                    Err(e) => {
+                        error = Some(e.0);
+                        Value::Null
+                    }
+                    Ok(v) => {
+                        let items = match v {
+                            Value::Array(items) => items,
+                            other => explode(b'\n', &other)?,
+                        };
+                        let domains: Vec<Vec<u8>> = trim_filter(&items)?
+                            .into_iter()
+                            .filter(|d| valid_domain(d))
+                            .collect();
+                        if domains.is_empty() {
+                            Value::Str(Vec::new())
+                        } else {
+                            list(domains)
+                        }
+                    }
+                }
+            }
+
+            "show_on_front" => {
+                if value == Value::Str(b"page".to_vec()) {
+                    value
+                } else {
+                    Value::Str(b"posts".to_vec())
+                }
+            }
+
+            "moderation_keys" | "disallowed_keys" => match self.strip_invalid_text(value)? {
+                Err(e) => {
+                    error = Some(e.0);
+                    Value::Null
+                }
+                Ok(v) => {
+                    let mut keys: Vec<Vec<u8>> = Vec::new();
+                    for k in trim_filter(&explode(b'\n', &v)?)? {
+                        // array_unique（最初に出たものを残す）
+                        if !keys.contains(&k) {
+                            keys.push(k);
+                        }
+                    }
+                    Value::Str(join(&keys, b'\n'))
+                }
+            },
+
+            _ => value,
+        };
+
+        if error.is_some() {
+            // うまくいかなければ、いま入っている値に戻す
+            return self.get_option(option);
+        }
+        Ok(value)
+    }
+}
+
+/// limited_email_domains / banned_email_domains に残すドメイン
+fn valid_domain(d: &[u8]) -> bool {
+    let has = |pat: &[u8]| d.windows(2).any(|w| w == pat);
+    !has(b"--")
+        && !has(b"..")
+        && !d.is_empty()
+        && d.iter()
+            .all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'.')
+}
+
+/// get_table_charset の、列の文字コードをまとめるところ
+fn table_charset(mut charsets: Vec<String>) -> Option<String> {
+    // utf8mb3 は utf8 の別名
+    if let Some(i) = charsets.iter().position(|c| c == "utf8mb3") {
+        charsets.remove(i);
+        if !charsets.iter().any(|c| c == "utf8") {
+            charsets.push("utf8".into());
+        }
+    }
+    match charsets.len() {
+        0 => None,
+        1 => charsets.pop(),
+        _ => {
+            charsets.retain(|c| c != "latin1");
+            if charsets.len() == 1 {
+                charsets.pop()
+            } else if charsets.len() == 2
+                && charsets.iter().any(|c| c == "utf8")
+                && charsets.iter().any(|c| c == "utf8mb4")
+            {
+                Some("utf8".into())
+            } else {
+                Some("ascii".into())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 期待値は PHP 8.3 で出した結果
+    #[test]
+    fn int_cast_like_php() {
+        let cases: &[(&str, i64)] = &[
+            ("1e3", 1000),
+            (" 12abc", 12),
+            ("9999999999999999999", i64::MAX),
+            ("1e100", i64::MAX),
+            ("-1e100", i64::MIN),
+            ("1e1000", 0),
+            ("0x1A", 0),
+            ("12 ", 12),
+            ("\n12", 12),
+            ("abc", 0),
+            (".5", 0),
+            ("-0", 0),
+        ];
+        for (s, want) in cases {
+            assert_eq!(str_to_int(s.as_bytes()), *want, "{s:?}");
+        }
+        assert_eq!(float_to_int(1e19), -8446744073709551616);
+        assert_eq!(float_to_int(-1e19), 8446744073709551616);
+        assert_eq!(float_to_int(1.8e19), -446744073709551616);
+        assert_eq!(float_to_int(-9.3e18), 9146744073709551616);
+        assert_eq!(float_to_int(f64::NAN), 0);
+    }
+
+    #[test]
+    fn strips_invalid_utf8() {
+        assert_eq!(
+            strip_invalid_utf8(b"a\xc3b\xe3\x81\x82", true),
+            b"ab\xe3\x81\x82"
+        );
+        assert_eq!(strip_invalid_utf8("x😀y".as_bytes(), false), b"xy");
+        assert_eq!(
+            strip_invalid_utf8("x😀y".as_bytes(), true),
+            "x😀y".as_bytes()
+        );
+        assert_eq!(strip_invalid_utf8(b"\xed\xa0\x80z", true), b"z");
+    }
+}

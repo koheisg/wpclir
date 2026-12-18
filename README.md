@@ -7,6 +7,7 @@ The command is `wpr`.
 MySQL / MariaDB directly. No PHP runtime and no WordPress bootstrap are needed.
 
 > Status: early development. Only `wpr option get` works so far.
+> Serialized values (such as `active_plugins`) are shown the same way WP-CLI shows them.
 > This project is not affiliated with the WP-CLI project.
 
 ## Install
@@ -45,7 +46,8 @@ cache if your site uses one.
 ## Roadmap
 
 - [x] `option get`
-- [ ] PHP serialized values (`option get` output, `search-replace`)
+- [x] PHP serialized values in `option get` output
+- [ ] PHP serialized values in `search-replace`
 - [ ] `option list` / `option update`
 - [ ] `post list` / `post get`
 - [ ] `search-replace` (`--dry-run`, `--export`)

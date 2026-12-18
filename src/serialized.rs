@@ -103,9 +103,91 @@ pub fn looks_serialized(input: &[u8]) -> bool {
     }
     let last = s[s.len() - 1];
     match s[0] {
-        b's' | b'a' | b'O' | b'C' | b'E' => matches!(last, b';' | b'}'),
+        // WordPress は C: を対象にしない
+        b's' | b'a' | b'O' | b'E' => matches!(last, b';' | b'}'),
         b'b' | b'i' | b'd' => last == b';',
         _ => false,
+    }
+}
+
+/// WordPress の maybe_unserialize() に相当する。シリアライズされていない値と、
+/// シリアライズされているように見えても壊れている値は、元の文字列のまま返す
+/// （WordPress は壊れた値を false にするが、ここではデータを失わないようにする）。
+pub fn maybe_unserialize(input: &[u8]) -> Value {
+    if looks_serialized(input)
+        && let Ok(v) = unserialize(input.trim_ascii())
+    {
+        return v;
+    }
+    Value::Str(input.to_vec())
+}
+
+/// 表示用に `r:` / `R:` を参照先の値で置き換えた木を返す。
+/// 自分自身を含む循環参照は、PHP の var_export と同じく NULL にする。
+/// 循環があったかどうかも返す（PHP の json_encode は循環があると失敗するため）。
+pub fn resolve_refs(v: &Value) -> (Value, bool) {
+    let mut slots = Vec::new();
+    collect_slots(v, &mut slots);
+    let mut counter = 0;
+    let mut cyclic = false;
+    let resolved = resolve(v, &slots, &mut counter, &mut Vec::new(), &mut cyclic);
+    (resolved, cyclic)
+}
+
+/// パーサと同じ順番（キー以外の値を前から順に、参照は数えない）で値を並べる。
+fn collect_slots<'a>(v: &'a Value, slots: &mut Vec<&'a Value>) {
+    if matches!(v, Value::Ref { .. }) {
+        return;
+    }
+    slots.push(v);
+    if let Value::Array(items) | Value::Object { props: items, .. } = v {
+        for (_, child) in items {
+            collect_slots(child, slots);
+        }
+    }
+}
+
+fn resolve(
+    v: &Value,
+    slots: &[&Value],
+    counter: &mut usize,
+    open: &mut Vec<usize>,
+    cyclic: &mut bool,
+) -> Value {
+    match v {
+        Value::Ref { index, .. } => {
+            // 展開中の値（祖先）を指していたら循環。展開の連鎖が深すぎる場合も打ち切る。
+            if open.contains(index) || open.len() > MAX_DEPTH {
+                *cyclic = true;
+                return Value::Null;
+            }
+            let Some(target) = slots.get(index - 1) else {
+                return Value::Null;
+            };
+            // 参照先の部分木は番号が連続しているので、参照先の番号から数え直す
+            let mut c = index - 1;
+            resolve(target, slots, &mut c, open, cyclic)
+        }
+        Value::Array(items) | Value::Object { props: items, .. } => {
+            *counter += 1;
+            open.push(*counter);
+            let resolved = items
+                .iter()
+                .map(|(k, child)| (k.clone(), resolve(child, slots, counter, open, cyclic)))
+                .collect();
+            open.pop();
+            match v {
+                Value::Object { class, .. } => Value::Object {
+                    class: class.clone(),
+                    props: resolved,
+                },
+                _ => Value::Array(resolved),
+            }
+        }
+        _ => {
+            *counter += 1;
+            v.clone()
+        }
     }
 }
 
@@ -587,5 +669,42 @@ mod tests {
         assert!(looks_serialized(b"N;"));
         assert!(!looks_serialized(b"hello"));
         assert!(!looks_serialized(b"i:1"));
+    }
+
+    #[test]
+    fn maybe_unserialize_keeps_plain_and_broken() {
+        assert_eq!(maybe_unserialize(b"hello"), s("hello"));
+        assert_eq!(maybe_unserialize(b"s:9:\"abc\";"), s("s:9:\"abc\";"));
+        assert_eq!(maybe_unserialize(b" i:5; "), Value::Int(5));
+    }
+
+    #[test]
+    fn resolve_refs_copies_target() {
+        // $a = [['k' => 'v']]; $a[1] = &$a[0];
+        let v = unserialize(b"a:2:{i:0;a:1:{s:1:\"k\";s:1:\"v\";}i:1;R:2;}").unwrap();
+        let inner = Value::Array(vec![(ks("k"), s("v"))]);
+        assert_eq!(
+            resolve_refs(&v),
+            (
+                Value::Array(vec![(Key::Int(0), inner.clone()), (Key::Int(1), inner)]),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn resolve_refs_breaks_cycles() {
+        // オブジェクトが自分自身を指す
+        let v = unserialize(b"O:8:\"stdClass\":1:{s:4:\"self\";r:1;}").unwrap();
+        assert_eq!(
+            resolve_refs(&v),
+            (
+                Value::Object {
+                    class: b"stdClass".to_vec(),
+                    props: vec![(ks("self"), Value::Null)]
+                },
+                true
+            )
+        );
     }
 }

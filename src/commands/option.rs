@@ -1,9 +1,10 @@
 //! wpr option ...
 
-use crate::{config::WpConfig, db};
+use crate::{config::WpConfig, db, output, serialized};
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
 use mysql::prelude::Queryable;
+use std::io::Write;
 
 #[derive(Subcommand, Debug)]
 pub enum OptionCmd {
@@ -40,10 +41,15 @@ fn get(cfg: &WpConfig, key: &str, format: Format) -> Result<()> {
         // WP-CLI と同じ文言
         bail!("Could not get '{key}' option. Does it exist?");
     };
-    let text = String::from_utf8_lossy(&bytes);
-    match format {
-        Format::Plaintext => println!("{text}"),
-        Format::Json => println!("{}", serde_json::to_string(&text)?),
-    }
+    // WordPress の get_option() と同じく、シリアライズされた値は配列などに戻す
+    let (value, cyclic) = serialized::resolve_refs(&serialized::maybe_unserialize(&bytes));
+    let mut line = match format {
+        Format::Plaintext => output::plaintext(&value),
+        // PHP の json_encode が失敗する値（循環参照、UTF-8 でない文字列など）は、WP-CLI と同じく空行になる
+        Format::Json if cyclic => Vec::new(),
+        Format::Json => output::json_encode(&value).unwrap_or_default().into_bytes(),
+    };
+    line.push(b'\n');
+    std::io::stdout().lock().write_all(&line)?;
     Ok(())
 }

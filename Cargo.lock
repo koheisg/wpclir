@@ -1338,7 +1338,6 @@ dependencies = [
  "clap",
  "mysql",
  "regex",
- "serde_json",
 ]
 
 [[package]]

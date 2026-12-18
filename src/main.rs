@@ -3,7 +3,7 @@
 mod commands;
 mod config;
 mod db;
-#[allow(dead_code)] // 次のステップで option get から使う
+mod output;
 mod serialized;
 
 use anyhow::Result;

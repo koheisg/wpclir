@@ -12,6 +12,7 @@ mod replace;
 mod sanitize;
 mod serialized;
 mod unicode_tables;
+mod url;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

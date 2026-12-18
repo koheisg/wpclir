@@ -55,7 +55,7 @@ cache if your site uses one.
 - [x] PHP serialized values in `option get` output
 - [x] PHP serialized values in `search-replace`
 - [x] `option list` (table, csv, json, count, yaml, total_bytes, `--unserialize`)
-- [x] `option update` (plain and JSON values, `--autoload`; `sanitize_option` in progress: numbers, lists, HTML text done)
+- [x] `option update` (plain and JSON values, `--autoload`; `sanitize_option` in progress: numbers, lists, HTML text, URLs and email done)
 - [ ] `post list` / `post get`
 - [x] `search-replace` (`--dry-run`, `--skip-columns`, `--skip-tables`)
 - [ ] `search-replace --export`, `--regex`, table arguments, multisite

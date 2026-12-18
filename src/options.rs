@@ -39,17 +39,14 @@ fn php_empty(s: &str) -> bool {
     s.is_empty() || s == "0"
 }
 
-/// untrailingslashit（末尾の / と \ を取る）。文字列以外はそのまま。
-pub fn untrailingslashit(v: Value) -> Value {
-    match v {
-        Value::Str(mut s) => {
-            while s.last().is_some_and(|&c| c == b'/' || c == b'\\') {
-                s.pop();
-            }
-            Value::Str(s)
-        }
-        other => other,
+/// untrailingslashit（rtrim( $value, '/\\' )）。文字列でない値は PHP と同じく文字列にしてから
+/// 削る（false や null は ""）。配列は TypeError。
+pub fn untrailingslashit(v: Value) -> Result<Value> {
+    let mut s = crate::sanitize::string_arg("rtrim", "Argument #1 ($string)", &v)?;
+    while s.last().is_some_and(|&c| c == b'/' || c == b'\\') {
+        s.pop();
     }
+    Ok(Value::Str(s))
 }
 
 /// maybe_serialize。配列とオブジェクトはシリアライズし、シリアライズ済みに見える文字列は
@@ -129,7 +126,7 @@ impl Options<'_> {
         if trailing.contains(&option)
             || (option == "wp_random_base" && at_least(self.version, (7, 2)))
         {
-            value = untrailingslashit(value);
+            value = untrailingslashit(value)?;
         }
         Ok(match value {
             Value::Str(s) => serialized::maybe_unserialize_wp(&s),
@@ -368,7 +365,11 @@ mod tests {
 
     #[test]
     fn untrailingslash() {
-        assert_eq!(untrailingslashit(s("http://a.test///")), s("http://a.test"));
-        assert_eq!(untrailingslashit(s("C:\\x\\")), s("C:\\x"));
+        assert_eq!(
+            untrailingslashit(s("http://a.test///")).unwrap(),
+            s("http://a.test")
+        );
+        assert_eq!(untrailingslashit(s("C:\\x\\")).unwrap(), s("C:\\x"));
+        assert_eq!(untrailingslashit(Value::Bool(false)).unwrap(), s(""));
     }
 }

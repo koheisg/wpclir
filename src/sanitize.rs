@@ -10,6 +10,7 @@ use crate::html;
 use crate::options::Options;
 use crate::output;
 use crate::serialized::{Key, Value};
+use crate::url;
 use anyhow::{Result, bail};
 use mysql::prelude::Queryable;
 
@@ -37,7 +38,7 @@ fn type_name(v: &Value) -> String {
 
 /// 文字列を受け取る組み込み関数に渡したときの変換（strict_types なし）。
 /// null は "" になり（PHP 8.1 からは非推奨の警告つき）、配列とオブジェクトは TypeError。
-fn string_arg(func: &str, arg: &str, v: &Value) -> Result<Vec<u8>> {
+pub fn string_arg(func: &str, arg: &str, v: &Value) -> Result<Vec<u8>> {
     match v {
         Value::Null => Ok(Vec::new()),
         Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_) => {
@@ -575,6 +576,79 @@ impl Options<'_> {
                 }
             },
 
+            "admin_email" | "new_admin_email" => match self.strip_invalid_text(value)? {
+                Err(e) => {
+                    error = Some(e.0);
+                    Value::Null
+                }
+                Ok(v) => {
+                    let email = sanitize_email(&string_arg("strlen", "Argument #1 ($string)", &v)?);
+                    if !is_email(&email) {
+                        error = Some("The email address entered did not appear to be a valid email address. Please enter a valid email address.".into());
+                    }
+                    Value::Str(email)
+                }
+            },
+
+            "ping_sites" => {
+                let mut sites = Vec::new();
+                for site in trim_filter(&explode(b'\n', &value)?)? {
+                    let url = url::sanitize_url(&site);
+                    if !(url.is_empty() || url == b"0") {
+                        sites.push(url);
+                    }
+                }
+                Value::Str(join(&sites, b'\n'))
+            }
+
+            "siteurl" | "home" => match self.strip_invalid_text(value)? {
+                Err(e) => {
+                    error = Some(e.0);
+                    Value::Null
+                }
+                Ok(v) => {
+                    let s = string_arg("preg_match", "Argument #2 ($subject)", &v)?;
+                    if has_http_url(&s) {
+                        Value::Str(url::sanitize_url(&string_arg(
+                            "ltrim",
+                            "Argument #1 ($string)",
+                            &v,
+                        )?))
+                    } else {
+                        error = Some(if option == "siteurl" {
+                            "The WordPress address you entered did not appear to be a valid URL. Please enter a valid URL."
+                        } else {
+                            "The Site address you entered did not appear to be a valid URL. Please enter a valid URL."
+                        }.into());
+                        Value::Null
+                    }
+                }
+            },
+
+            "permalink_structure" | "category_base" | "tag_base" | "wp_random_base" => {
+                let v = match self.strip_invalid_text(value)? {
+                    Err(e) => {
+                        error = Some(e.0);
+                        Value::Null
+                    }
+                    Ok(v) => {
+                        let u =
+                            url::sanitize_url(&string_arg("ltrim", "Argument #1 ($string)", &v)?);
+                        Value::Str(replace_all(&u, b"http://", b""))
+                    }
+                };
+                if option == "permalink_structure"
+                    && error.is_none()
+                    && let Value::Str(s) = &v
+                    && !s.is_empty()
+                    && !has_structure_tag(s)
+                {
+                    error =
+                        Some("A structure tag is required when using custom permalinks.".into());
+                }
+                v
+            }
+
             "blog_charset" => match value {
                 Value::Str(s) => Value::Str(
                     s.into_iter()
@@ -679,6 +753,151 @@ impl Options<'_> {
         }
         Ok(value)
     }
+}
+
+/// str_replace
+fn replace_all(hay: &[u8], needle: &[u8], rep: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hay.len());
+    let mut i = 0;
+    while i < hay.len() {
+        if hay[i..].starts_with(needle) {
+            out.extend_from_slice(rep);
+            i += needle.len();
+        } else {
+            out.push(hay[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// preg_match( '#http(s?)://(.+)#i', $value )
+fn has_http_url(s: &[u8]) -> bool {
+    (0..s.len()).any(|i| {
+        let rest = &s[i..];
+        if rest.len() < 4 || !rest[..4].eq_ignore_ascii_case(b"http") {
+            return false;
+        }
+        let try_from =
+            |j: usize| rest.len() > j + 3 && &rest[j..j + 3] == b"://" && rest[j + 3] != b'\n';
+        // (s?) は付くほうから試し、だめなら付かないほうも試す
+        (rest.get(4).is_some_and(|c| c.eq_ignore_ascii_case(&b's')) && try_from(5)) || try_from(4)
+    })
+}
+
+/// preg_match( '/%[^\/%]+%/', $value )
+fn has_structure_tag(s: &[u8]) -> bool {
+    (0..s.len()).any(|i| {
+        s[i] == b'%' && {
+            let n = s[i + 1..]
+                .iter()
+                .take_while(|&&c| c != b'/' && c != b'%')
+                .count();
+            n > 0 && s.get(i + 1 + n) == Some(&b'%')
+        }
+    })
+}
+
+/// 正規表現の /^[...]+$/（$ は末尾の改行 1 つの前でも合う）
+fn all_match_dollar(s: &[u8], ok: impl Fn(u8) -> bool) -> bool {
+    let body = s
+        .strip_suffix(b"\n")
+        .filter(|b| !b.is_empty() && b.iter().all(|&c| ok(c)));
+    (!s.is_empty() && s.iter().all(|&c| ok(c))) || body.is_some()
+}
+
+fn email_local_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"!#$%&'*+/=?^_`{|}~.-".contains(&c)
+}
+
+fn trim_chars<'a>(s: &'a [u8], chars: &[u8]) -> &'a [u8] {
+    let start = s.iter().position(|c| !chars.contains(c)).unwrap_or(s.len());
+    let end = s
+        .iter()
+        .rposition(|c| !chars.contains(c))
+        .map_or(start, |e| e + 1);
+    &s[start..end]
+}
+
+/// sanitize_email
+fn sanitize_email(email: &[u8]) -> Vec<u8> {
+    if email.len() < 6 || !email[1..].contains(&b'@') {
+        return Vec::new();
+    }
+    let at = 1 + email[1..].iter().position(|&c| c == b'@').unwrap_or(0);
+    let (local, domain) = (&email[..at], &email[at + 1..]);
+    let local: Vec<u8> = local
+        .iter()
+        .copied()
+        .filter(|&c| email_local_char(c))
+        .collect();
+    if local.is_empty() {
+        return Vec::new();
+    }
+    // /\.{2,}/ を消す
+    let mut d = Vec::with_capacity(domain.len());
+    let mut i = 0;
+    while i < domain.len() {
+        if domain[i] == b'.' {
+            let n = domain[i..].iter().take_while(|&&c| c == b'.').count();
+            if n == 1 {
+                d.push(b'.');
+            }
+            i += n;
+        } else {
+            d.push(domain[i]);
+            i += 1;
+        }
+    }
+    let domain = trim_chars(&d, b" \t\n\r\0\x0b.");
+    if domain.is_empty() {
+        return Vec::new();
+    }
+    let subs: Vec<&[u8]> = domain.split(|&c| c == b'.').collect();
+    if subs.len() < 2 {
+        return Vec::new();
+    }
+    let new_subs: Vec<Vec<u8>> = subs
+        .iter()
+        .map(|sub| {
+            trim_chars(sub, b" \t\n\r\0\x0b-")
+                .iter()
+                .copied()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == b'-')
+                .collect::<Vec<u8>>()
+        })
+        .filter(|sub| !sub.is_empty())
+        .collect();
+    if new_subs.len() < 2 {
+        return Vec::new();
+    }
+    [local, b"@".to_vec(), join(&new_subs, b'.')].concat()
+}
+
+/// is_email
+fn is_email(email: &[u8]) -> bool {
+    if email.len() < 6 || !email[1..].contains(&b'@') {
+        return false;
+    }
+    let at = 1 + email[1..].iter().position(|&c| c == b'@').unwrap_or(0);
+    let (local, domain) = (&email[..at], &email[at + 1..]);
+    if !all_match_dollar(local, email_local_char) {
+        return false;
+    }
+    if domain.windows(2).any(|w| w == b"..") {
+        return false;
+    }
+    if trim_chars(domain, b" \t\n\r\0\x0b.") != domain {
+        return false;
+    }
+    let subs: Vec<&[u8]> = domain.split(|&c| c == b'.').collect();
+    if subs.len() < 2 {
+        return false;
+    }
+    subs.iter().all(|sub| {
+        trim_chars(sub, b" \t\n\r\0\x0b-") == *sub
+            && all_match_dollar(sub, |c| c.is_ascii_alphanumeric() || c == b'-')
+    })
 }
 
 /// limited_email_domains / banned_email_domains に残すドメイン

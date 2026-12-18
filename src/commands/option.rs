@@ -351,7 +351,7 @@ fn update(
 
     value = opts.sanitize_option(key, value)?;
     if ["siteurl", "home", "category_base", "tag_base"].contains(&key) {
-        value = options::untrailingslashit(value);
+        value = options::untrailingslashit(value)?;
     }
     let old_value = opts.get_option(key)?;
     let old_value = opts.sanitize_option(key, old_value)?;

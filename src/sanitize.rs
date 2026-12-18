@@ -6,6 +6,7 @@
 //! PHP が TypeError で止まる入力（配列を explode に渡すなど）は、WP-CLI では PHP の
 //! Fatal error になる。wpr では同じ文言の Error にする。
 
+use crate::html;
 use crate::options::Options;
 use crate::output;
 use crate::serialized::{Key, Value};
@@ -474,6 +475,16 @@ impl Options<'_> {
         })
     }
 
+    /// get_option( 'blog_charset' ) を option_blog_charset のフィルター（_canonical_charset）に通したもの
+    fn blog_charset(&mut self) -> Result<String> {
+        let v = self.get_option("blog_charset")?;
+        let s = match &v {
+            Value::Array(_) => "Array".to_string(),
+            other => String::from_utf8_lossy(&output::plaintext(other)).into_owned(),
+        };
+        Ok(html::canonical_charset(&s))
+    }
+
     /// sanitize_option( $option, $value )
     pub fn sanitize_option(&mut self, option: &str, value: Value) -> Result<Value> {
         let mut error: Option<String> = None;
@@ -515,6 +526,54 @@ impl Options<'_> {
                     value
                 }
             }
+
+            "blogdescription" | "blogname" => {
+                let original = value.clone();
+                let mut stripped = self.strip_invalid_text(value)?;
+                let changed = match &stripped {
+                    Ok(v) => !crate::options::identical(v, &original),
+                    Err(_) => true,
+                };
+                if changed {
+                    // 列に入らない文字があったら、絵文字を文字参照にしてからもう一度
+                    let encoded = match &original {
+                        Value::Str(s) => match html::encode_emoji(s) {
+                            Some(e) => Value::Str(e),
+                            None => Value::Null,
+                        },
+                        other => other.clone(),
+                    };
+                    stripped = self.strip_invalid_text(encoded)?;
+                }
+                match stripped {
+                    Err(e) => {
+                        error = Some(e.0);
+                        Value::Null
+                    }
+                    Ok(v) => {
+                        let charset = self.blog_charset()?;
+                        Value::Str(html::esc_html(&to_string(&v)?, &charset))
+                    }
+                }
+            }
+
+            "date_format" | "time_format" | "mailserver_url" | "mailserver_login"
+            | "mailserver_pass" | "upload_path" => match self.strip_invalid_text(value)? {
+                Err(e) => {
+                    error = Some(e.0);
+                    Value::Null
+                }
+                Ok(v) => {
+                    let text =
+                        html::strip_tags(&string_arg("strip_tags", "Argument #1 ($string)", &v)?);
+                    match html::kses_data_stripped(&text) {
+                        Some(t) => Value::Str(t),
+                        None => bail!(
+                            "wpr はまだこの値を WordPress と同じに整えられません（制御文字を消すとタグになる部分があります）"
+                        ),
+                    }
+                }
+            },
 
             "blog_charset" => match value {
                 Value::Str(s) => Value::Str(

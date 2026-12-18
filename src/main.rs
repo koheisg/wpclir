@@ -4,6 +4,8 @@ mod commands;
 mod config;
 mod db;
 mod formatter;
+mod html;
+mod html_tables;
 mod options;
 mod output;
 mod replace;

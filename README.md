@@ -55,7 +55,7 @@ cache if your site uses one.
 - [x] PHP serialized values in `option get` output
 - [x] PHP serialized values in `search-replace`
 - [x] `option list` (table, csv, json, count, yaml, total_bytes, `--unserialize`)
-- [x] `option update` (plain and JSON values, `--autoload`; `sanitize_option` in progress: numbers, lists, HTML text, URLs, email, language, timezone and role done; differences between WordPress versions handled for the option API, `sanitize_option` itself, URLs, HTML escaping, emoji, language files and roles; email checks are the same in every version; not yet for `wp_kses` before 7.2)
+- [x] `option update` (plain and JSON values, `--autoload`; `sanitize_option` in progress: numbers, lists, HTML text, URLs, email, language, timezone and role done; differences between WordPress versions handled for the option API, `sanitize_option` itself, URLs, HTML escaping, emoji, language files, roles and the older `wp_kses` before 7.2 (how 7.0–7.1 read tag attributes is an error for now); email checks are the same in every version)
 - [ ] `post list` / `post get`
 - [x] `search-replace` (`--dry-run`, `--skip-columns`, `--skip-tables`)
 - [ ] `search-replace --export`, `--regex`, table arguments, multisite

@@ -779,11 +779,30 @@ impl Options<'_> {
                 Ok(v) => {
                     let text =
                         html::strip_tags(&string_arg("strip_tags", "Argument #1 ($string)", &v)?);
-                    match html::kses_data_stripped(&text) {
-                        Some(t) => Value::Str(t),
-                        None => bail!(
-                            "wpr はまだこの値を WordPress と同じに整えられません（制御文字を消すとタグになる部分があります）"
-                        ),
+                    if !at_least(ver, (7, 2)) {
+                        // 7.2 より前は正規表現で読む古い wp_kses
+                        let (charset, is_utf8) = self.esc_html_charset()?;
+                        let norm = html::NormFlavor {
+                            numeric_first: at_least(ver, (6, 9)),
+                            nonzero_digit: at_least(ver, (7, 0)),
+                        };
+                        let esc = |t: &[u8]| html::esc_html(t, &charset, is_utf8, norm);
+                        let legacy = crate::kses_legacy::Legacy {
+                            url: self.url_flavor(),
+                            norm,
+                            attr_name_55: at_least(ver, (5, 5)),
+                            split_66: at_least(ver, (6, 6)),
+                            hair_html_api: at_least(ver, (7, 0)),
+                            esc_html: &esc,
+                        };
+                        Value::Str(legacy.kses(&text)?)
+                    } else {
+                        match html::kses_data_stripped(&text) {
+                            Some(t) => Value::Str(t),
+                            None => bail!(
+                                "wpr はまだこの値を WordPress と同じに整えられません（制御文字を消すとタグになる部分があります）"
+                            ),
+                        }
                     }
                 }
             },

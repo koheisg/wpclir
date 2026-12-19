@@ -7,6 +7,7 @@ mod db;
 mod formatter;
 mod html;
 mod html_tables;
+mod kses_legacy;
 mod options;
 mod output;
 mod replace;

@@ -500,7 +500,7 @@ fn bad_protocol_once(content: &[u8], count: u32, flavor: UrlFlavor) -> Vec<u8> {
 }
 
 /// wp_kses_bad_protocol
-fn kses_bad_protocol(content: &[u8], flavor: UrlFlavor) -> Vec<u8> {
+pub fn kses_bad_protocol(content: &[u8], flavor: UrlFlavor) -> Vec<u8> {
     let mut content = kses_no_null(content);
     if flavor.http_fast_path
         && (content.starts_with(b"https://") || content.starts_with(b"http://"))

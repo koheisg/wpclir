@@ -793,6 +793,7 @@ impl Options<'_> {
                             attr_name_55: at_least(ver, (5, 5)),
                             split_66: at_least(ver, (6, 6)),
                             hair_html_api: at_least(ver, (7, 0)),
+                            hair_newlines_71: at_least(ver, (7, 1)),
                             esc_html: &esc,
                         };
                         Value::Str(legacy.kses(&text)?)

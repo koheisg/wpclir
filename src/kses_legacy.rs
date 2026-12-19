@@ -8,10 +8,11 @@
 //! 版による違い:
 //! - 属性名の形は 5.5 から /^[_a-zA-Z][-_a-zA-Z0-9:.]*/（それより前は /^[-a-zA-Z:]+/）
 //! - wp_kses_split は 6.6 から "</" のあとが英字でないものと "<!" で始まるものを別に扱う
-//! - 7.0 から wp_kses_hair は HTML API で属性を読む（まだ移していないので、属性が残る入力はエラー）
+//! - 7.0 から wp_kses_hair は HTML API（WP_HTML_Tag_Processor）で属性を読む。
+//!   7.1 から値の中の CR と CRLF を LF にしてから文字参照を戻す
 
 use crate::url::{self, UrlFlavor};
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 /// $allowedtags（要素名, 許す属性）
 const ALLOWED_TAGS: &[(&str, &[&str])] = &[
@@ -63,6 +64,8 @@ pub struct Legacy<'a> {
     pub split_66: bool,
     /// wp_kses_hair が HTML API を使う（7.0〜7.1）
     pub hair_html_api: bool,
+    /// HTML API が属性の値の CR を LF にする（7.1 から）
+    pub hair_newlines_71: bool,
     /// esc_html（wp_pre_kses_less_than が使う）
     pub esc_html: &'a dyn Fn(&[u8]) -> Vec<u8>,
 }
@@ -349,12 +352,7 @@ impl Legacy<'_> {
     /// wp_kses_hair：属性の並びを読む
     fn hair(&self, attr: &[u8]) -> Result<Vec<Attr>> {
         if self.hair_html_api {
-            if attr.iter().all(|&c| is_space(c) || c == b'/') {
-                return Ok(Vec::new());
-            }
-            bail!(
-                "wpr はまだ WordPress 7.0〜7.1 の wp_kses が属性を読む動きを再現できません（HTML API 版の wp_kses_hair）"
-            );
+            return Ok(self.hair_html_api(attr));
         }
         let mut out: Vec<Attr> = Vec::new();
         let add = |out: &mut Vec<Attr>, a: Attr| {
@@ -469,6 +467,46 @@ impl Legacy<'_> {
         Ok(out)
     }
 
+    /// 7.0〜7.1 の wp_kses_hair：`<wp {$attr}>` を WP_HTML_Tag_Processor で読み、
+    /// 属性ごとに値を戻して（URI なら wp_kses_bad_protocol を通して）書き直す
+    fn hair_html_api(&self, attr: &[u8]) -> Vec<Attr> {
+        let Some(tokens) = tag_processor_attributes(attr) else {
+            return Vec::new();
+        };
+        tokens
+            .into_iter()
+            .map(|(name, value)| {
+                let Some(raw) = value else {
+                    return Attr {
+                        whole: name.clone(),
+                        name,
+                    };
+                };
+                let raw = if self.hair_newlines_71 {
+                    replace(&replace(&raw, b"\r\n", b"\n"), b"\r", b"\n")
+                } else {
+                    raw
+                };
+                let value = self.uri_value(&name, &decode_attribute(&raw));
+                let mut recoded = Vec::with_capacity(value.len());
+                for &c in &value {
+                    match c {
+                        b'&' => recoded.extend_from_slice(b"&amp;"),
+                        b'<' => recoded.extend_from_slice(b"&lt;"),
+                        b'>' => recoded.extend_from_slice(b"&gt;"),
+                        b'\'' => recoded.extend_from_slice(b"&apos;"),
+                        b'"' => recoded.extend_from_slice(b"&quot;"),
+                        _ => recoded.push(c),
+                    }
+                }
+                Attr {
+                    whole: [&name, b"=\"".as_slice(), &recoded, b"\""].concat(),
+                    name,
+                }
+            })
+            .collect()
+    }
+
     /// URI の属性なら wp_kses_bad_protocol を通す
     fn uri_value(&self, name: &[u8], value: &[u8]) -> Vec<u8> {
         let low = name.to_ascii_lowercase();
@@ -483,6 +521,182 @@ impl Legacy<'_> {
 struct Attr {
     name: Vec<u8>,
     whole: Vec<u8>,
+}
+
+/// HTML の空白（HTML API の " \t\f\r\n"）
+fn is_html_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | 0x0c | b'\r' | b'\n')
+}
+
+/// 小文字の属性名と生の値（値なしは None）
+type RawAttr = (Vec<u8>, Option<Vec<u8>>);
+
+/// WP_HTML_Tag_Processor が `<wp {$attr}>` から読む属性（小文字の名前, 生の値。値なしは None）。
+/// 同じ名前は最初のものだけ。タグが閉じない（引用符が閉じないなど）ときは None。
+/// $attr は wp_kses_split2 が切り出したものなので `>` も NUL も入っていない。
+fn tag_processor_attributes(attr: &[u8]) -> Option<Vec<RawAttr>> {
+    let html = [b"<wp ".as_slice(), attr, b">"].concat();
+    let len = html.len();
+    let span = |from: usize, stop: &dyn Fn(u8) -> bool| {
+        html[from.min(len)..]
+            .iter()
+            .take_while(|&&c| !stop(c))
+            .count()
+    };
+    let name_stop = |c: u8| c == b'=' || c == b'/' || c == b'>' || is_html_space(c);
+    let mut out: Vec<RawAttr> = Vec::new();
+    let mut at = 3;
+    loop {
+        // parse_next_attribute
+        at += span(at, &|c| !(is_html_space(c) || c == b'/'));
+        if at >= len {
+            return None;
+        }
+        let name_len = if html[at] == b'=' {
+            1 + span(at + 1, &name_stop)
+        } else {
+            span(at, &name_stop)
+        };
+        if name_len == 0 || at + name_len >= len {
+            break;
+        }
+        let attribute_start = at;
+        let name = &html[at..at + name_len];
+        at += name_len;
+        at += span(at, &|c| !is_html_space(c));
+        if at >= len {
+            return None;
+        }
+        let (value, attribute_end) = if html[at] == b'=' {
+            at += 1;
+            at += span(at, &|c| !is_html_space(c));
+            if at >= len {
+                return None;
+            }
+            match html[at] {
+                q @ (b'"' | b'\'') => {
+                    let start = at + 1;
+                    let end = start + span(start, &|c| c == q);
+                    at = end + 1;
+                    (Some(html[start..end.min(len)].to_vec()), end + 1)
+                }
+                _ => {
+                    let start = at;
+                    at += span(start, &|c| c == b'>' || is_html_space(c));
+                    (Some(html[start..at].to_vec()), at)
+                }
+            }
+        } else {
+            (None, attribute_start + name_len)
+        };
+        if attribute_end >= len {
+            return None;
+        }
+        let comparable = name.to_ascii_lowercase();
+        if !out.iter().any(|(n, _)| *n == comparable) {
+            out.push((comparable, value));
+        }
+    }
+    Some(out)
+}
+
+/// WP_HTML_Decoder::decode_attribute（7.0 と 7.1 で結果は同じ）
+fn decode_attribute(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut was_at = 0;
+    let mut at = 0;
+    while let Some(p) = text[at..].iter().position(|&c| c == b'&') {
+        let amp = at + p;
+        if let Some((rep, n)) = read_character_reference(text, amp) {
+            out.extend_from_slice(&text[was_at..amp]);
+            out.extend_from_slice(rep.as_bytes());
+            at = amp + n;
+            was_at = at;
+        } else {
+            at = amp + 1;
+        }
+    }
+    out.extend_from_slice(&text[was_at..]);
+    out
+}
+
+/// 0x80〜0x9F の数値参照は Windows-1252 として読む
+const WINDOWS_1252: [u32; 32] = [
+    0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039,
+    0x0152, 0x8D, 0x017D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
+];
+
+/// WP_HTML_Decoder::read_character_reference（属性の中）：（戻した文字, 読んだバイト数）
+fn read_character_reference(text: &[u8], at: usize) -> Option<(String, usize)> {
+    let len = text.len();
+    if at + 1 >= len {
+        return None;
+    }
+    if text[at + 1] == b'#' {
+        if at + 2 >= len {
+            return None;
+        }
+        let mut digits_at = at + 2;
+        let hex = matches!(text[digits_at], b'x' | b'X');
+        let (max_digits, is_digit): (usize, fn(&u8) -> bool) = if hex {
+            digits_at += 1;
+            (6, u8::is_ascii_hexdigit)
+        } else {
+            (7, u8::is_ascii_digit)
+        };
+        let count = |from: usize, f: &dyn Fn(&u8) -> bool| {
+            text[from.min(len)..].iter().take_while(|c| f(c)).count()
+        };
+        let zeros = count(digits_at, &|c| *c == b'0');
+        let digits = count(digits_at + zeros, &is_digit);
+        let after = digits_at + zeros + digits;
+        let end = if text.get(after) == Some(&b';') {
+            after + 1
+        } else {
+            after
+        };
+        if digits == 0 && zeros == 0 {
+            return None;
+        }
+        if digits == 0 || digits > max_digits {
+            return Some(("\u{FFFD}".to_string(), end - at));
+        }
+        let s = std::str::from_utf8(&text[digits_at + zeros..after]).ok()?;
+        let mut cp = u32::from_str_radix(s, if hex { 16 } else { 10 }).ok()?;
+        if (0x80..=0x9F).contains(&cp) {
+            cp = WINDOWS_1252[(cp - 0x80) as usize];
+        }
+        let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
+        return Some((ch.to_string(), end - at));
+    }
+    let name_at = at + 1;
+    if name_at + 2 > len {
+        return None;
+    }
+    let (name, rep) = named_reference(&text[name_at..])?;
+    let after = name_at + name.len();
+    if name.last() != Some(&b';')
+        && after < len
+        && (text[after].is_ascii_alphanumeric() || text[after] == b'=')
+    {
+        // セミコロンなしで英数字か = が続くものは、属性の中では戻さない
+        return None;
+    }
+    Some((rep.to_string(), after - at))
+}
+
+/// 先頭に合う一番長い HTML5 の名前つき文字参照（WP_Token_Map::read_token）
+fn named_reference(s: &[u8]) -> Option<(&'static [u8], &'static str)> {
+    use crate::html_tables::HTML5_NAMED_REFS as T;
+    let key = &s[..2];
+    let from = T.partition_point(|(n, _)| &n[..2] < key);
+    T[from..]
+        .iter()
+        .take_while(|(n, _)| &n[..2] == key)
+        .filter(|(n, _)| s.starts_with(n))
+        .max_by_key(|(n, _)| n.len())
+        .copied()
 }
 
 /// 先頭が q で囲まれた値なら（値, 閉じた引用符の次の位置）
@@ -560,6 +774,7 @@ mod tests {
             attr_name_55: true,
             split_66: true,
             hair_html_api: false,
+            hair_newlines_71: false,
             esc_html: esc,
         }
     }
@@ -570,6 +785,31 @@ mod tests {
             |t: &[u8]| crate::html::esc_html(t, "UTF-8", true, crate::html::NormFlavor::LATEST);
         let k = legacy(&esc);
         assert_eq!(k.kses(b"< b>bold").unwrap(), b"<b>bold");
+    }
+
+    #[test]
+    fn html_api_reads_attributes() {
+        let esc =
+            |t: &[u8]| crate::html::esc_html(t, "UTF-8", true, crate::html::NormFlavor::LATEST);
+        let mut k = legacy(&esc);
+        k.hair_html_api = true;
+        let run = |k: &Legacy, s: &str| String::from_utf8(k.kses(s.as_bytes()).unwrap()).unwrap();
+        // 名前は小文字、同じ名前は最初だけ、値は戻してから書き直す
+        assert_eq!(
+            run(&k, "< a HREF=javascript:x TITLE='a&quot;b' title=c>"),
+            "<a href=\"x\" title=\"a&quot;b\">"
+        );
+        // セミコロンなしで英数字か = が続く参照は戻さない
+        assert_eq!(
+            run(&k, "< a title=\"&notit;&not=1&copy\">"),
+            "<a title=\"&amp;notit;&amp;not=1&amp;copy\">"
+        );
+        // 引用符が閉じないとタグが閉じず、属性はなし
+        assert_eq!(run(&k, "< a title=\"x>"), "<a>");
+        // CR は 7.1 から LF にする
+        assert_eq!(run(&k, "< a title=\"a\r\nb\">"), "<a title=\"a\r\nb\">");
+        k.hair_newlines_71 = true;
+        assert_eq!(run(&k, "< a title=\"a\r\nb\">"), "<a title=\"a\nb\">");
     }
 }
 
@@ -608,6 +848,7 @@ mod dump {
             attr_name_55: ge(5, 5),
             split_66: ge(6, 6),
             hair_html_api: ge(7, 0),
+            hair_newlines_71: ge(7, 1),
             esc_html: &esc,
         };
         let mut w = String::new();

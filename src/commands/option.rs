@@ -2,7 +2,7 @@
 
 use crate::formatter::{self, Formatter, Item};
 use crate::serialized::Value;
-use crate::{config::WpConfig, db, output, serialized};
+use crate::{config::WpConfig, db, options, output, serialized};
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
 use mysql::prelude::Queryable;
@@ -172,19 +172,33 @@ fn like_pattern(p: &str) -> String {
 }
 
 /// wp-includes/version.php の $wp_version をテキストとして読む。読めなければ None。
-pub fn wp_version(config_path: &Path) -> Option<(u32, u32)> {
+pub fn wp_version(config_path: &Path) -> options::WpVersion {
     let dir = config_path.parent()?;
     let src = std::fs::read_to_string(dir.join("wp-includes/version.php")).ok()?;
-    let re = regex::Regex::new(r#"\$wp_version\s*=\s*['"]([0-9]+)\.([0-9]+)"#).ok()?;
-    let cap = re.captures(&src)?;
-    Some((cap[1].parse().ok()?, cap[2].parse().ok()?))
+    parse_wp_version(&src)
+}
+
+fn parse_wp_version(src: &str) -> options::WpVersion {
+    let re = regex::Regex::new(
+        r#"\$wp_version\s*=\s*['"]([0-9]+)\.([0-9]+)(?:\.([0-9]+))?([^'"]*)['"]"#,
+    )
+    .ok()?;
+    let cap = re.captures(src)?;
+    let rest = &cap[4];
+    Some(options::WpRelease {
+        major: cap[1].parse().ok()?,
+        minor: cap[2].parse().ok()?,
+        patch: cap.get(3).map_or(Some(0), |m| m.as_str().parse().ok())?,
+        // "-src" は開発用のチェックアウトの印で、開発版ではない（WP-CLI も外して比べる）
+        pre: !rest.is_empty() && rest != "-src",
+    })
 }
 
 /// 自動読み込みを表す autoload の値。WordPress 6.6 から auto と auto-on が増えた。
 /// バージョンがわからないときは新しいほうに合わせる。
 fn autoload_values(config_path: &Path) -> &'static [&'static str] {
     match wp_version(config_path) {
-        Some(v) if v < (6, 6) => &["on", "yes"],
+        v if options::wp_cli_before(v, (6, 6)) => &["on", "yes"],
         _ => &["yes", "on", "auto-on", "auto"],
     }
 }
@@ -362,7 +376,7 @@ fn update(
             None => output::success(&format!("Value passed for '{key}' option is unchanged.")),
             Some(a) => {
                 let on = a == "on" || a == "yes";
-                let a = match (version.is_some_and(|v| v < (6, 6)), on) {
+                let a = match (options::wp_cli_before(version, (6, 6)), on) {
                     (true, true) => "yes",
                     (true, false) => "no",
                     (false, true) => "on",

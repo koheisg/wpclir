@@ -2,7 +2,9 @@
 //!
 //! フック（フィルターとアクション）とオブジェクトキャッシュは動かない。それ以外の判断
 //! （値の比較、シリアライズ、autoload の決め方、INSERT と UPDATE の使い分け）は WordPress と同じ。
-//! WordPress 6.6 より前は autoload の扱いが違うので、バージョンで切り替える。
+//! バージョンによる違い（4.9 から。autoload は 6.6、古い名前の読み替えは 5.5、
+//! is_serialized の "+" は 5.3 と E: は 6.1、maybe_unserialize の trim は 5.5、
+//! wp_random_base の末尾の / は 7.2）は、wp-includes/version.php を見て切り替える。
 
 use crate::serialized::{self, Key, Value};
 use crate::{config::WpConfig, db, output};
@@ -10,11 +12,42 @@ use anyhow::{Result, bail};
 use mysql::Conn;
 use mysql::prelude::Queryable;
 
-/// WordPress のバージョン（わからなければ None。そのときは新しいほうに合わせる）。
-pub type WpVersion = Option<(u32, u32)>;
+/// wp-includes/version.php の $wp_version（"6.6.2" や "6.6-RC1" を数にしたもの）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WpRelease {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+    /// "-beta1" や "-RC1" などがついた開発版
+    pub pre: bool,
+}
 
-fn at_least(version: WpVersion, want: (u32, u32)) -> bool {
-    version.is_none_or(|v| v >= want)
+/// WordPress のバージョン（わからなければ None。そのときは新しいほうに合わせる）。
+pub type WpVersion = Option<WpRelease>;
+
+/// WordPress のコードがそのバージョン以降のものか（開発版は、そのバージョンのコードとみなす）
+pub fn at_least(version: WpVersion, want: (u32, u32)) -> bool {
+    version.is_none_or(|v| (v.major, v.minor) >= want)
+}
+
+/// 修正が古いブランチにも入ったとき（セキュリティリリース）に、そのバージョンに入っているか。
+/// `fixed` は (メジャー, マイナー, 修正の入ったパッチ番号)、`since` はそれより新しい版。
+pub fn has_backport(version: WpVersion, fixed: &[(u32, u32, u32)], since: (u32, u32)) -> bool {
+    let Some(v) = version else { return true };
+    if (v.major, v.minor) >= since {
+        return true;
+    }
+    fixed
+        .iter()
+        .any(|&(ma, mi, pa)| (ma, mi) == (v.major, v.minor) && v.patch >= pa)
+}
+
+/// WP-CLI の Utils\wp_version_compare( $since, '<' )（PHP の version_compare なので、
+/// "6.6-RC1" は 6.6 より前になる）
+pub fn wp_cli_before(version: WpVersion, since: (u32, u32)) -> bool {
+    version.is_some_and(|v| {
+        (v.major, v.minor) < since || ((v.major, v.minor) == since && v.patch == 0 && v.pre)
+    })
 }
 
 pub struct Options<'a> {
@@ -27,15 +60,6 @@ pub struct Options<'a> {
     pub prefix: String,
     /// wp-config.php の場所（WPLANG で languages フォルダを探すのに使う）
     pub config_path: Option<std::path::PathBuf>,
-}
-
-/// 名前が変わったオプション（WordPress 5.5）
-fn renamed(option: &str) -> Option<&'static str> {
-    match option {
-        "blacklist_keys" => Some("disallowed_keys"),
-        "comment_whitelist" => Some("comment_previously_approved"),
-        _ => None,
-    }
 }
 
 /// PHP の empty()（オプション名に使う。"" と "0" が空）
@@ -55,12 +79,12 @@ pub fn untrailingslashit(v: Value) -> Result<Value> {
 
 /// maybe_serialize。配列とオブジェクトはシリアライズし、シリアライズ済みに見える文字列は
 /// もう一度シリアライズする（二重シリアライズ）。それ以外はそのまま。
-pub fn maybe_serialize(v: &Value) -> Value {
+pub fn maybe_serialize(v: &Value, flavor: serialized::Flavor) -> Value {
     match v {
         Value::Array(_) | Value::Object { .. } | Value::Custom { .. } | Value::Enum(_) => {
             Value::Str(serialized::serialize(v))
         }
-        Value::Str(s) if serialized::is_serialized(s, false) => {
+        Value::Str(s) if serialized::is_serialized_as(s, false, flavor) => {
             Value::Str(serialized::serialize(v))
         }
         other => other.clone(),
@@ -103,6 +127,27 @@ impl Options<'_> {
         })
     }
 
+    /// 名前が変わったオプション。WordPress 5.5 から、古い名前は新しい名前に読み替える。
+    fn renamed(&self, option: &str) -> Option<&'static str> {
+        if !at_least(self.version, (5, 5)) {
+            return None;
+        }
+        match option {
+            "blacklist_keys" => Some("disallowed_keys"),
+            "comment_whitelist" => Some("comment_previously_approved"),
+            _ => None,
+        }
+    }
+
+    /// このバージョンの is_serialized と maybe_unserialize の違い
+    pub fn flavor(&self) -> serialized::Flavor {
+        serialized::Flavor {
+            plus: at_least(self.version, (5, 3)),
+            enum_token: at_least(self.version, (6, 1)),
+            trim: at_least(self.version, (5, 5)),
+        }
+    }
+
     fn raw(&mut self, option: &str) -> Result<Option<Vec<u8>>> {
         let sql = format!(
             "SELECT option_value FROM {} WHERE option_name = ? LIMIT 1",
@@ -118,7 +163,7 @@ impl Options<'_> {
         if php_empty(option) {
             return Ok(Value::Bool(false));
         }
-        if let Some(new) = renamed(option) {
+        if let Some(new) = self.renamed(option) {
             return self.get_option(new);
         }
         let Some(raw) = self.raw(option)? else {
@@ -135,7 +180,7 @@ impl Options<'_> {
             value = untrailingslashit(value)?;
         }
         Ok(match value {
-            Value::Str(s) => serialized::maybe_unserialize_wp(&s),
+            Value::Str(s) => serialized::maybe_unserialize_wp(&s, self.flavor()),
             other => other,
         })
     }
@@ -178,14 +223,17 @@ impl Options<'_> {
         let Some(option) = Self::check_name(option)? else {
             return Ok(false);
         };
-        if let Some(new) = renamed(&option) {
+        if let Some(new) = self.renamed(&option) {
             return self.update_option(new, value, autoload);
         }
         let value = self.sanitize_option(&option, value)?;
         let old_value = self.get_option(&option)?;
 
         if identical(&value, &old_value)
-            || identical(&maybe_serialize(&value), &maybe_serialize(&old_value))
+            || identical(
+                &maybe_serialize(&value, self.flavor()),
+                &maybe_serialize(&old_value, self.flavor()),
+            )
         {
             return Ok(false);
         }
@@ -199,7 +247,7 @@ impl Options<'_> {
             return self.add_option(&option, value, autoload);
         }
 
-        let serialized_value = maybe_serialize(&value);
+        let serialized_value = maybe_serialize(&value, self.flavor());
         let mut new_autoload: Option<String> = None;
         if at_least(self.version, (6, 6)) {
             if autoload.is_some() {
@@ -251,7 +299,7 @@ impl Options<'_> {
     /// add_option。update_option から、オプションがまだないときに呼ばれる。
     fn add_option(&mut self, option: &str, value: Value, autoload: Option<&str>) -> Result<bool> {
         let value = self.sanitize_option(option, value)?;
-        let serialized_value = maybe_serialize(&value);
+        let serialized_value = maybe_serialize(&value, self.flavor());
         let autoload = if at_least(self.version, (6, 6)) {
             self.determine_autoload(&serialized_value, autoload)
         } else if autoload == Some("no") {
@@ -319,20 +367,53 @@ fn from_json(v: serde_json::Value) -> Value {
 mod tests {
     use super::*;
 
+    const L: serialized::Flavor = serialized::Flavor::LATEST;
+
     fn s(v: &str) -> Value {
         Value::Str(v.as_bytes().to_vec())
     }
 
     #[test]
     fn maybe_serialize_like_wordpress() {
-        assert_eq!(maybe_serialize(&s("hello")), s("hello"));
+        assert_eq!(maybe_serialize(&s("hello"), L), s("hello"));
         // シリアライズ済みに見える文字列は二重にする
-        assert_eq!(maybe_serialize(&s("i:5;")), s("s:4:\"i:5;\";"));
+        assert_eq!(maybe_serialize(&s("i:5;"), L), s("s:4:\"i:5;\";"));
         assert_eq!(
-            maybe_serialize(&Value::Array(vec![(Key::Int(0), s("a"))])),
+            maybe_serialize(&Value::Array(vec![(Key::Int(0), s("a"))]), L),
             s("a:1:{i:0;s:1:\"a\";}")
         );
-        assert_eq!(maybe_serialize(&Value::Int(5)), Value::Int(5));
+        assert_eq!(maybe_serialize(&Value::Int(5), L), Value::Int(5));
+        // WordPress 5.3 より前は "+" つきの数をシリアライズ済みとみなさない
+        let old = serialized::Flavor {
+            plus: false,
+            enum_token: false,
+            trim: false,
+        };
+        assert_eq!(maybe_serialize(&s("i:+5;"), old), s("i:+5;"));
+        assert_eq!(maybe_serialize(&s("i:+5;"), L), s("s:5:\"i:+5;\";"));
+    }
+
+    #[test]
+    fn version_gates() {
+        let v = |major, minor, patch, pre| {
+            Some(WpRelease {
+                major,
+                minor,
+                patch,
+                pre,
+            })
+        };
+        assert!(wp_cli_before(v(6, 6, 0, true), (6, 6)));
+        assert!(!wp_cli_before(v(6, 6, 0, false), (6, 6)));
+        assert!(wp_cli_before(v(6, 5, 9, false), (6, 6)));
+        assert!(!wp_cli_before(None, (6, 6)));
+        let fixed = [(7, 1, 5), (4, 9, 36)];
+        assert!(has_backport(v(7, 1, 5, false), &fixed, (7, 2)));
+        assert!(!has_backport(v(7, 1, 4, false), &fixed, (7, 2)));
+        assert!(has_backport(v(7, 2, 0, false), &fixed, (7, 2)));
+        assert!(!has_backport(v(4, 9, 35, false), &fixed, (7, 2)));
+        assert!(!has_backport(v(4, 6, 99, false), &fixed, (7, 2)));
+        assert!(has_backport(None, &fixed, (7, 2)));
     }
 
     #[test]

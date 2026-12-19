@@ -103,6 +103,30 @@ pub fn php_trim(s: &[u8]) -> &[u8] {
 /// WordPress の is_serialized() をそのまま移したもの。`strict` が false なら、
 /// 末尾が ; や } でなくてもよい（maybe_serialize が使う）。
 pub fn is_serialized(data: &[u8], strict: bool) -> bool {
+    is_serialized_as(data, strict, Flavor::LATEST)
+}
+
+/// WordPress のバージョンによる is_serialized() の違い
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Flavor {
+    /// 数の形に "+" を許す（WordPress 5.3 から）
+    pub plus: bool,
+    /// E:（enum）を認める（WordPress 6.1 から）
+    pub enum_token: bool,
+    /// maybe_unserialize で前後の空白を削ってから unserialize する（WordPress 5.5 から）
+    pub trim: bool,
+}
+
+impl Flavor {
+    pub const LATEST: Flavor = Flavor {
+        plus: true,
+        enum_token: true,
+        trim: true,
+    };
+}
+
+/// 指定したバージョンの is_serialized()
+pub fn is_serialized_as(data: &[u8], strict: bool, flavor: Flavor) -> bool {
     let data = php_trim(data);
     if data == b"N;" {
         return true;
@@ -132,7 +156,7 @@ pub fn is_serialized(data: &[u8], strict: bool) -> bool {
         n > 0 && rest.get(n) == Some(&end)
     };
     match data[0] {
-        b's' | b'a' | b'O' | b'E' => {
+        b's' | b'a' | b'O' => {
             if data[0] == b's' {
                 if strict {
                     if data[data.len() - 2] != b'"' {
@@ -144,14 +168,17 @@ pub fn is_serialized(data: &[u8], strict: bool) -> bool {
             }
             digits_then(&|c| c.is_ascii_digit(), b':')
         }
+        b'E' if flavor.enum_token => digits_then(&|c| c.is_ascii_digit(), b':'),
         b'b' | b'i' | b'd' => {
-            let ok = digits_then(&|c| c.is_ascii_digit() || b".E+-".contains(&c), b';');
+            let num =
+                |c: u8| c.is_ascii_digit() || b".E-".contains(&c) || (flavor.plus && c == b'+');
+            let ok = digits_then(&num, b';');
             if !ok {
                 return false;
             }
             if strict {
                 // 最初の ; で終わっていること（正規表現の $ は末尾の改行 1 つも許す）
-                let n = data[2..].iter().take_while(|&&c| c.is_ascii_digit() || b".E+-".contains(&c)).count();
+                let n = data[2..].iter().take_while(|&&c| num(c)).count();
                 let end = 2 + n + 1;
                 end == data.len()
             } else {
@@ -271,13 +298,25 @@ pub fn maybe_unserialize(input: &[u8]) -> Value {
 
 /// WordPress の maybe_unserialize() と同じ。壊れた値は PHP の unserialize と同じく false になる。
 /// get_option など、WordPress と同じ判断をしたいところで使う。
-pub fn maybe_unserialize_wp(input: &[u8]) -> Value {
-    if looks_serialized(input) {
-        return unserialize(php_trim(input))
+/// PHP の unserialize は値のあとに余分なデータがあっても、読めた値を返す（PHP 8.3 からは警告つき）。
+pub fn maybe_unserialize_wp(input: &[u8], flavor: Flavor) -> Value {
+    if is_serialized_as(input, true, flavor) {
+        let data = if flavor.trim { php_trim(input) } else { input };
+        return unserialize_prefix(data)
             .map(|v| resolve_refs(&v).0)
             .unwrap_or(Value::Bool(false));
     }
     Value::Str(input.to_vec())
+}
+
+/// 先頭の値だけを読む（後ろに余分なデータがあってもよい）。
+pub fn unserialize_prefix(input: &[u8]) -> Result<Value, Error> {
+    let mut p = Parser {
+        buf: input,
+        pos: 0,
+        slots: 0,
+    };
+    p.value(0)
 }
 
 /// 表示用に `r:` / `R:` を参照先の値で置き換えた木を返す。
@@ -644,6 +683,30 @@ pub fn numeric_key(s: &[u8]) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_serialized_by_version() {
+        let old = Flavor {
+            plus: false,
+            enum_token: false,
+            trim: false,
+        };
+        assert!(is_serialized(b"i:+5;", true));
+        assert!(!is_serialized_as(b"i:+5;", true, old));
+        assert!(is_serialized(b"E:7:\"Foo:Bar\";", true));
+        assert!(!is_serialized_as(b"E:7:\"Foo:Bar\";", true, old));
+        // trim なし（5.5 より前）は前に空白があると unserialize が失敗して false
+        assert_eq!(maybe_unserialize_wp(b" i:5;", old), Value::Bool(false));
+        assert_eq!(
+            maybe_unserialize_wp(b" i:5;", Flavor::LATEST),
+            Value::Int(5)
+        );
+        // 後ろに余分なデータがあっても読めた値を返す（PHP の unserialize と同じ）
+        assert_eq!(
+            maybe_unserialize_wp(b"a:0:{}i:6;", Flavor::LATEST),
+            Value::Array(vec![])
+        );
+    }
 
     fn s(v: &str) -> Value {
         Value::Str(v.as_bytes().to_vec())

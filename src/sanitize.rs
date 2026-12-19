@@ -7,10 +7,10 @@
 //! Fatal error になる。wpr では同じ文言の Error にする。
 
 use crate::html;
-use crate::options::Options;
+use crate::options::{Options, at_least, has_backport};
 use crate::output;
 use crate::serialized::{Key, Value};
-use crate::timezones::TIMEZONES;
+use crate::timezones::{TIMEZONES, TIMEZONES_ALL};
 use crate::url;
 use anyhow::{Result, bail};
 use mysql::prelude::Queryable;
@@ -546,7 +546,19 @@ impl Options<'_> {
     /// sanitize_option( $option, $value )
     pub fn sanitize_option(&mut self, option: &str, value: Value) -> Result<Value> {
         let mut error: Option<String> = None;
+        let ver = self.version;
+        // WordPress 5.5 で blacklist_keys から名前が変わった
+        let keys_option = if at_least(ver, (5, 5)) {
+            "disallowed_keys"
+        } else {
+            "blacklist_keys"
+        };
         let value = match option {
+            // まだ分岐がなかったバージョン
+            "fileupload_maxk" if !at_least(ver, (6, 1)) => value,
+            "wp_random_base" if !at_least(ver, (7, 2)) => value,
+            "show_on_front" if !has_backport(ver, SHOW_ON_FRONT_FIXED, (7, 2)) => value,
+
             "thumbnail_size_w"
             | "thumbnail_size_h"
             | "medium_size_w"
@@ -578,7 +590,18 @@ impl Options<'_> {
             },
 
             "default_ping_status" | "default_comment_status" => {
-                if to_string(&value)? == b"0" || value == Value::Str(Vec::new()) {
+                let empty = Value::Str(Vec::new());
+                let close = if at_least(ver, (6, 4)) {
+                    // '0' === (string) $value || '' === $value
+                    to_string(&value)? == b"0" || value == empty
+                } else if at_least(ver, (5, 5)) {
+                    // '0' == $value || '' === $value
+                    loose_eq_str(b"0", &value) || value == empty
+                } else {
+                    // '0' == $value || '' == $value
+                    loose_eq_str(b"0", &value) || loose_eq_str(b"", &value)
+                };
+                if close {
                     Value::Str(b"closed".to_vec())
                 } else {
                     value
@@ -694,6 +717,12 @@ impl Options<'_> {
                         Value::Str(replace_all(&u, b"http://", b""))
                     }
                 };
+                if option == "permalink_structure" && error.is_some() && !at_least(ver, (5, 9)) {
+                    // WordPress 5.9 より前は、WP_Error のまま preg_match に渡してしまう
+                    bail!(
+                        "Uncaught TypeError: preg_match(): Argument #2 ($subject) must be of type string, WP_Error given"
+                    );
+                }
                 if option == "permalink_structure"
                     && error.is_none()
                     && let Value::Str(s) = &v
@@ -708,7 +737,12 @@ impl Options<'_> {
 
             "WPLANG" => {
                 let allowed = self.allowed_languages()?;
-                let ok = matches!(&value, Value::Str(s) if allowed.iter().any(|a| a == s));
+                let ok = if at_least(ver, (5, 5)) {
+                    matches!(&value, Value::Str(s) if allowed.iter().any(|a| a == s))
+                } else {
+                    // in_array の緩い比較（true はどの言語とも等しくなる）
+                    allowed.iter().any(|a| loose_eq_str(a, &value))
+                };
                 if !ok && !php_empty_value(&value) {
                     // 入っていない言語なら、いまの値のまま
                     self.get_option(option)?
@@ -718,8 +752,17 @@ impl Options<'_> {
             }
 
             "timezone_string" => {
-                let ok =
-                    matches!(&value, Value::Str(s) if TIMEZONES.iter().any(|t| t.as_bytes() == s));
+                // WordPress 6.1 から、古い名前（後方互換のリンク）も認める
+                let zones = if at_least(ver, (6, 1)) {
+                    TIMEZONES
+                } else {
+                    TIMEZONES_ALL
+                };
+                let ok = if at_least(ver, (5, 5)) {
+                    matches!(&value, Value::Str(s) if zones.iter().any(|t| t.as_bytes() == s))
+                } else {
+                    zones.iter().any(|t| loose_eq_str(t.as_bytes(), &value))
+                };
                 if !ok && !php_empty_value(&value) {
                     error = Some("The timezone you have entered is not valid. Please select a valid timezone.".into());
                 }
@@ -737,6 +780,14 @@ impl Options<'_> {
                     value
                 }
             }
+
+            // WordPress 6.3 より前は型を確かめずに preg_replace に渡す
+            "blog_charset" if !at_least(ver, (6, 3)) => preg_keep(value, |c| {
+                c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
+            })?,
+            "gmt_offset" if !at_least(ver, (6, 3)) => preg_keep(value, |c| {
+                c.is_ascii_digit() || matches!(c, b':' | b'.' | b'-')
+            })?,
 
             "blog_charset" => match value {
                 Value::Str(s) => Value::Str(
@@ -816,22 +867,24 @@ impl Options<'_> {
                 }
             }
 
-            "moderation_keys" | "disallowed_keys" => match self.strip_invalid_text(value)? {
-                Err(e) => {
-                    error = Some(e.0);
-                    Value::Null
-                }
-                Ok(v) => {
-                    let mut keys: Vec<Vec<u8>> = Vec::new();
-                    for k in trim_filter(&explode(b'\n', &v)?)? {
-                        // array_unique（最初に出たものを残す）
-                        if !keys.contains(&k) {
-                            keys.push(k);
-                        }
+            o if o == "moderation_keys" || o == keys_option => {
+                match self.strip_invalid_text(value)? {
+                    Err(e) => {
+                        error = Some(e.0);
+                        Value::Null
                     }
-                    Value::Str(join(&keys, b'\n'))
+                    Ok(v) => {
+                        let mut keys: Vec<Vec<u8>> = Vec::new();
+                        for k in trim_filter(&explode(b'\n', &v)?)? {
+                            // array_unique（最初に出たものを残す）
+                            if !keys.contains(&k) {
+                                keys.push(k);
+                            }
+                        }
+                        Value::Str(join(&keys, b'\n'))
+                    }
                 }
-            },
+            }
 
             _ => value,
         };
@@ -886,6 +939,99 @@ fn available_languages(dir: &str) -> Vec<Vec<u8>> {
         }
     }
     out
+}
+
+/// show_on_front の分岐が入ったバージョン（7.1.5 と、古いブランチへのセキュリティリリース）
+const SHOW_ON_FRONT_FIXED: &[(u32, u32, u32)] = &[
+    (4, 7, 40),
+    (4, 8, 35),
+    (4, 9, 36),
+    (5, 0, 32),
+    (5, 1, 29),
+    (5, 2, 31),
+    (5, 3, 28),
+    (5, 4, 26),
+    (5, 5, 25),
+    (5, 6, 24),
+    (5, 7, 22),
+    (5, 8, 20),
+    (5, 9, 21),
+    (6, 0, 19),
+    (6, 1, 17),
+    (6, 2, 16),
+    (6, 3, 15),
+    (6, 4, 15),
+    (6, 5, 15),
+    (6, 6, 12),
+    (6, 7, 12),
+    (6, 8, 13),
+    (6, 9, 12),
+    (7, 0, 9),
+    (7, 1, 5),
+];
+
+fn num_f64(n: &output::Num) -> f64 {
+    match n {
+        output::Num::Int(i) => *i as f64,
+        output::Num::Float(f) => *f,
+    }
+}
+
+/// 数どうしの == （どちらも整数なら整数で、そうでなければ小数で比べる）
+fn num_eq(a: &output::Num, b: &output::Num) -> bool {
+    match (a, b) {
+        (output::Num::Int(x), output::Num::Int(y)) => x == y,
+        _ => num_f64(a) == num_f64(b),
+    }
+}
+
+/// PHP 8 の `$lit == $value`（$lit は文字列）。
+fn loose_eq_str(lit: &[u8], v: &Value) -> bool {
+    let lit_num = output::php_numeric(lit);
+    match v {
+        Value::Null => lit.is_empty(),
+        Value::Bool(b) => !(lit.is_empty() || lit == b"0") == *b,
+        Value::Int(i) => match &lit_num {
+            Some(n) => num_eq(n, &output::Num::Int(*i)),
+            None => lit == output::plaintext(v).as_slice(),
+        },
+        Value::Float(f) => match &lit_num {
+            Some(n) => num_f64(n) == *f,
+            None => lit == output::plaintext(v).as_slice(),
+        },
+        Value::Str(s) => match (&lit_num, output::php_numeric(s)) {
+            (Some(a), Some(b)) => num_eq(a, &b),
+            _ => lit == s.as_slice(),
+        },
+        _ => false,
+    }
+}
+
+/// preg_replace( '/[^...]/', '', $value ) で、`keep` に合う文字だけを残す。
+/// 配列なら要素ごとに（キーはそのまま）、要素の配列は "Array" になる。
+fn preg_keep(value: Value, keep: fn(u8) -> bool) -> Result<Value> {
+    let filter = |v: &Value| -> Result<Value> {
+        let s = match v {
+            Value::Array(_) => b"Array".to_vec(),
+            other => to_string(other)?,
+        };
+        Ok(Value::Str(s.into_iter().filter(|&c| keep(c)).collect()))
+    };
+    match value {
+        Value::Array(items) => Ok(Value::Array(
+            items
+                .into_iter()
+                .map(|(k, v)| Ok((k, filter(&v)?)))
+                .collect::<Result<_>>()?,
+        )),
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_) => {
+            filter(&value)
+        }
+        other => bail!(
+            "Uncaught TypeError: preg_replace(): Argument #3 ($subject) must be of type array|string, {} given",
+            type_name(&other)
+        ),
+    }
 }
 
 /// PHP の empty()
@@ -1109,6 +1255,53 @@ fn table_charset(mut charsets: Vec<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loose_eq_str_like_php8() {
+        // php -r の結果（$lit == $v）
+        let st = |x: &str| Value::Str(x.as_bytes().to_vec());
+        let vals = vec![
+            Value::Null,
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Int(0),
+            Value::Int(1),
+            Value::Float(0.0),
+            Value::Float(-0.0),
+            st("0"),
+            st(""),
+            st("0.0"),
+            st(" 0"),
+            st("0 "),
+            st("00"),
+            st("0e5"),
+            st("a"),
+            Value::Array(vec![]),
+            st("Array"),
+            st("1e0"),
+            st("1"),
+            Value::Float(1.0),
+            st("+0"),
+        ];
+        for (lit, want) in [
+            ("0", "FFTTFTTTFTTTTTFFFFFFT"),
+            ("", "TFTFFFFFTFFFFFFFFFFFF"),
+            ("1", "FTFFTFFFFFFFFFFFFTTTF"),
+            ("en_US", "FTFFFFFFFFFFFFFFFFFFF"),
+        ] {
+            let got: String = vals
+                .iter()
+                .map(|v| {
+                    if loose_eq_str(lit.as_bytes(), v) {
+                        'T'
+                    } else {
+                        'F'
+                    }
+                })
+                .collect();
+            assert_eq!(got, want, "{lit:?}");
+        }
+    }
 
     // 期待値は PHP 8.3 で出した結果
     #[test]

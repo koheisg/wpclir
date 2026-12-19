@@ -673,7 +673,7 @@ impl Options<'_> {
             "ping_sites" => {
                 let mut sites = Vec::new();
                 for site in trim_filter(&explode(b'\n', &value)?)? {
-                    let url = url::sanitize_url(&site);
+                    let url = url::sanitize_url(&site, self.url_flavor());
                     if !(url.is_empty() || url == b"0") {
                         sites.push(url);
                     }
@@ -689,11 +689,10 @@ impl Options<'_> {
                 Ok(v) => {
                     let s = string_arg("preg_match", "Argument #2 ($subject)", &v)?;
                     if has_http_url(&s) {
-                        Value::Str(url::sanitize_url(&string_arg(
-                            "ltrim",
-                            "Argument #1 ($string)",
-                            &v,
-                        )?))
+                        Value::Str(url::sanitize_url(
+                            &string_arg("ltrim", "Argument #1 ($string)", &v)?,
+                            self.url_flavor(),
+                        ))
                     } else {
                         error = Some(if option == "siteurl" {
                             "The WordPress address you entered did not appear to be a valid URL. Please enter a valid URL."
@@ -712,8 +711,10 @@ impl Options<'_> {
                         Value::Null
                     }
                     Ok(v) => {
-                        let u =
-                            url::sanitize_url(&string_arg("ltrim", "Argument #1 ($string)", &v)?);
+                        let u = url::sanitize_url(
+                            &string_arg("ltrim", "Argument #1 ($string)", &v)?,
+                            self.url_flavor(),
+                        );
                         Value::Str(replace_all(&u, b"http://", b""))
                     }
                 };

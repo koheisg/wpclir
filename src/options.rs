@@ -148,6 +148,18 @@ impl Options<'_> {
         }
     }
 
+    /// このバージョンの esc_url と wp_kses_bad_protocol の違い
+    pub fn url_flavor(&self) -> crate::url::UrlFlavor {
+        crate::url::UrlFlavor {
+            ltrim: at_least(self.version, (5, 3)),
+            sms: at_least(self.version, (5, 3)),
+            irc6_ircs: at_least(self.version, (5, 6)),
+            terminate_colon: at_least(self.version, (5, 3)),
+            colon_entity: at_least(self.version, (5, 4)),
+            http_fast_path: at_least(self.version, (6, 2)),
+        }
+    }
+
     fn raw(&mut self, option: &str) -> Result<Option<Vec<u8>>> {
         let sql = format!(
             "SELECT option_value FROM {} WHERE option_name = ? LIMIT 1",

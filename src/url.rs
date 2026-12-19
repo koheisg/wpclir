@@ -2,6 +2,7 @@
 //!
 //! - esc_url（wp-includes/formatting.php、WordPress 7.2.0）
 //! - wp_kses_bad_protocol とその下請け（wp-includes/kses.php）
+//! - WordPress 4.9 からの違いは [`UrlFlavor`] で切り替える
 //! - wp_parse_url と PHP 8.3 の parse_url（ext/standard/url.c の php_url_parse_ex2）
 
 /// wp_allowed_protocols の既定（kses_allowed_protocols のフィルターは動かない）
@@ -9,6 +10,44 @@ const ALLOWED_PROTOCOLS: &[&str] = &[
     "http", "https", "ftp", "ftps", "mailto", "news", "irc", "irc6", "ircs", "gopher", "nntp",
     "feed", "telnet", "mms", "rtsp", "sms", "svn", "tel", "fax", "xmpp", "webcal", "urn",
 ];
+
+/// WordPress のバージョンによる esc_url と wp_kses_bad_protocol の違い
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UrlFlavor {
+    /// esc_url が先頭の空白を削る（5.3 から）
+    pub ltrim: bool,
+    /// 許すプロトコルに sms がある（5.3 から）
+    pub sms: bool,
+    /// 許すプロトコルに irc6 と ircs がある（5.6 から）
+    pub irc6_ircs: bool,
+    /// &#58 や &#x3a に ; を足してから区切る（5.3 から）
+    pub terminate_colon: bool,
+    /// &colon; でも区切る（5.4 から）
+    pub colon_entity: bool,
+    /// http:// と https:// で始まるならそのまま通す（6.2 から）
+    pub http_fast_path: bool,
+}
+
+impl UrlFlavor {
+    /// いちばん新しい版（テスト用）
+    #[cfg(test)]
+    pub const LATEST: UrlFlavor = UrlFlavor {
+        ltrim: true,
+        sms: true,
+        irc6_ircs: true,
+        terminate_colon: true,
+        colon_entity: true,
+        http_fast_path: true,
+    };
+
+    fn allows(&self, scheme: &[u8]) -> bool {
+        ALLOWED_PROTOCOLS.iter().any(|p| {
+            p.as_bytes() == scheme
+                && (self.sms || *p != "sms")
+                && (self.irc6_ircs || !matches!(*p, "irc6" | "ircs"))
+        })
+    }
+}
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
@@ -354,7 +393,7 @@ fn kses_decode_entities(s: &[u8]) -> Vec<u8> {
 }
 
 /// wp_kses_bad_protocol_once2
-fn bad_protocol_once2(scheme: &[u8]) -> Vec<u8> {
+fn bad_protocol_once2(scheme: &[u8], flavor: UrlFlavor) -> Vec<u8> {
     let scheme = kses_decode_entities(scheme);
     // /\s/（PCRE の \s：空白、\t \n \v \f \r）
     let scheme: Vec<u8> = scheme
@@ -362,7 +401,7 @@ fn bad_protocol_once2(scheme: &[u8]) -> Vec<u8> {
         .filter(|c| !matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))
         .collect();
     let scheme = kses_no_null(&scheme).to_ascii_lowercase();
-    if ALLOWED_PROTOCOLS.iter().any(|p| p.as_bytes() == scheme) {
+    if flavor.allows(&scheme) {
         [scheme.as_slice(), b":"].concat()
     } else {
         Vec::new()
@@ -406,7 +445,7 @@ fn terminate_colon_refs(s: &[u8]) -> Vec<u8> {
 }
 
 /// /:|&#0*58;|&#x0*3a;|&colon;/i で最初に区切れる位置と長さ
-fn find_colon(s: &[u8]) -> Option<(usize, usize)> {
+fn find_colon(s: &[u8], colon_entity: bool) -> Option<(usize, usize)> {
     for i in 0..s.len() {
         if s[i] == b':' {
             return Some((i, 1));
@@ -415,7 +454,7 @@ fn find_colon(s: &[u8]) -> Option<(usize, usize)> {
             continue;
         }
         let rest = &s[i + 1..];
-        if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"colon;") {
+        if colon_entity && rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"colon;") {
             return Some((i, 7));
         }
         if rest.first() == Some(&b'#') {
@@ -432,9 +471,13 @@ fn find_colon(s: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// wp_kses_bad_protocol_once
-fn bad_protocol_once(content: &[u8], count: u32) -> Vec<u8> {
-    let content = terminate_colon_refs(content);
-    let Some((at, len)) = find_colon(&content) else {
+fn bad_protocol_once(content: &[u8], count: u32, flavor: UrlFlavor) -> Vec<u8> {
+    let content = if flavor.terminate_colon {
+        terminate_colon_refs(content)
+    } else {
+        content.to_vec()
+    };
+    let Some((at, len)) = find_colon(&content, flavor.colon_entity) else {
         return content;
     };
     let (head, tail) = (&content[..at], &content[at + len..]);
@@ -442,12 +485,12 @@ fn bad_protocol_once(content: &[u8], count: u32) -> Vec<u8> {
         return content;
     }
     let mut rest = trim(tail).to_vec();
-    let protocol = bad_protocol_once2(head);
+    let protocol = bad_protocol_once2(head, flavor);
     if protocol == b"feed:" {
         if count > 2 {
             return Vec::new();
         }
-        rest = bad_protocol_once(&rest, count + 1);
+        rest = bad_protocol_once(&rest, count + 1, flavor);
         // empty()：'' と '0' は空
         if rest.is_empty() || rest == b"0" {
             return rest;
@@ -457,15 +500,17 @@ fn bad_protocol_once(content: &[u8], count: u32) -> Vec<u8> {
 }
 
 /// wp_kses_bad_protocol
-fn kses_bad_protocol(content: &[u8]) -> Vec<u8> {
+fn kses_bad_protocol(content: &[u8], flavor: UrlFlavor) -> Vec<u8> {
     let mut content = kses_no_null(content);
-    if content.starts_with(b"https://") || content.starts_with(b"http://") {
+    if flavor.http_fast_path
+        && (content.starts_with(b"https://") || content.starts_with(b"http://"))
+    {
         return content;
     }
     let mut iterations = 0;
     loop {
         let original = content.clone();
-        content = bad_protocol_once(&content, 1);
+        content = bad_protocol_once(&content, 1, flavor);
         iterations += 1;
         if original == content {
             return content;
@@ -484,14 +529,17 @@ fn url_char(c: u8) -> bool {
 }
 
 /// sanitize_url（= esc_url( $url, null, 'db' )）。$url はもう文字列にしてあるもの。
-pub fn sanitize_url(url: &[u8]) -> Vec<u8> {
+pub fn sanitize_url(url: &[u8], flavor: UrlFlavor) -> Vec<u8> {
     if url.is_empty() {
         return Vec::new();
     }
-    let start = url
-        .iter()
-        .position(|&c| !is_trim_char(c))
-        .unwrap_or(url.len());
+    let start = if flavor.ltrim {
+        url.iter()
+            .position(|&c| !is_trim_char(c))
+            .unwrap_or(url.len())
+    } else {
+        0
+    };
     let url = replace(&url[start..], b" ", b"%20");
     let mut url: Vec<u8> = url.into_iter().filter(|&c| url_char(c)).collect();
     if url.is_empty() {
@@ -558,7 +606,7 @@ pub fn sanitize_url(url: &[u8]) -> Vec<u8> {
     if url.first() == Some(&b'/') {
         return url;
     }
-    let good = kses_bad_protocol(&url);
+    let good = kses_bad_protocol(&url, flavor);
     if !good.eq_ignore_ascii_case(&url) {
         return Vec::new();
     }
@@ -580,5 +628,35 @@ mod tests {
         assert_eq!(u.port, Some(8080));
         assert_eq!(parse_url(b"http:///x"), None);
         assert_eq!(parse_url(b"example.com:80").unwrap().port, Some(80));
+    }
+
+    #[test]
+    fn sanitize_url_by_version() {
+        // 期待値は各版のコードを写した PHP の参照実装の結果
+        let old = UrlFlavor {
+            ltrim: false,
+            sms: false,
+            irc6_ircs: false,
+            terminate_colon: false,
+            colon_entity: false,
+            http_fast_path: false,
+        };
+        let l = UrlFlavor::LATEST;
+        assert_eq!(sanitize_url(b"sms:123", l), b"sms:123");
+        assert_eq!(sanitize_url(b"sms:123", old), b"");
+        assert_eq!(sanitize_url(b"ircs://a.b", l), b"ircs://a.b");
+        assert_eq!(sanitize_url(b"ircs://a.b", old), b"");
+        assert_eq!(sanitize_url(b" /cat", l), b"/cat");
+        assert_eq!(sanitize_url(b" /cat", old), b"http://%20/cat");
+        // 6.2 より前は http:// で始まっても &#58 に ; を足す（5.3 から）
+        let mid = UrlFlavor {
+            http_fast_path: false,
+            ..l
+        };
+        assert_eq!(
+            sanitize_url(b"http://a.com/?x=&#58", l),
+            b"http://a.com/?x=&#58"
+        );
+        assert_eq!(sanitize_url(b"http://a.com/?x=&#58", mid), b"");
     }
 }

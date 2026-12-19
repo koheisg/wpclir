@@ -642,7 +642,7 @@ impl Options<'_> {
                 }
             }
         };
-        let mut langs = available_languages(&lang_dir);
+        let mut langs = available_languages(&lang_dir, at_least(self.version, (6, 5)));
         // is_multisite()
         let multisite = match consts.get("MULTISITE") {
             Some(c) => !matches!(c.as_php_string().as_deref(), Some("" | "0")),
@@ -908,8 +908,10 @@ impl Options<'_> {
             "default_role" => {
                 let roles_key = format!("{}user_roles", self.prefix);
                 let roles = self.get_option(&roles_key)?;
-                if !has_role(&roles, &value)?
-                    && has_role(&roles, &Value::Str(b"subscriber".to_vec()))?
+                // 7.0 から get_role は ?? で引くので、TypeError の文言が変わる
+                let on_array = at_least(ver, (7, 0));
+                if !has_role(&roles, &value, on_array)?
+                    && has_role(&roles, &Value::Str(b"subscriber".to_vec()), on_array)?
                 {
                     Value::Str(b"subscriber".to_vec())
                 } else {
@@ -1045,7 +1047,8 @@ impl Options<'_> {
 
 /// get_available_languages( $dir )：*.mo と *.l10n.php の名前から、continents-cities、ms-、admin- で
 /// 始まるものを除く。glob の "*" は "." で始まる名前に合わない。
-fn available_languages(dir: &str) -> Vec<Vec<u8>> {
+/// `l10n_php` が偽（6.5 より前）なら *.mo だけを見る。
+fn available_languages(dir: &str, l10n_php: bool) -> Vec<Vec<u8>> {
     use std::os::unix::ffi::OsStrExt;
     let dir = format!("{}/", dir.trim_end_matches('/'));
     let mut names: Vec<Vec<u8>> = match std::fs::read_dir(&dir) {
@@ -1062,7 +1065,9 @@ fn available_languages(dir: &str) -> Vec<Vec<u8>> {
         .filter(|n| n.ends_with(b".mo"))
         .cloned()
         .collect();
-    files.extend(names.iter().filter(|n| n.ends_with(b".l10n.php")).cloned());
+    if l10n_php {
+        files.extend(names.iter().filter(|n| n.ends_with(b".l10n.php")).cloned());
+    }
     let mut out: Vec<Vec<u8>> = Vec::new();
     for f in files {
         // basename( $f, '.mo' ) のあと basename( $f, '.l10n.php' )。名前全体が接尾辞なら削らない
@@ -1073,7 +1078,12 @@ fn available_languages(dir: &str) -> Vec<Vec<u8>> {
                 s
             }
         };
-        let name = strip(strip(f, b".mo"), b".l10n.php");
+        let name = strip(f, b".mo");
+        let name = if l10n_php {
+            strip(name, b".l10n.php")
+        } else {
+            name
+        };
         if name.starts_with(b"continents-cities")
             || name.starts_with(b"ms-")
             || name.starts_with(b"admin-")
@@ -1194,10 +1204,8 @@ fn php_empty_value(v: &Value) -> bool {
 }
 
 /// get_role( $role ) があるか。$wp_roles->role_objects[ $role ] と同じくキーの型をそろえて探す。
-fn has_role(roles: &Value, role: &Value) -> Result<bool> {
-    let Value::Array(items) = roles else {
-        return Ok(false);
-    };
+/// `on_array` が真（7.0 から）なら、使えないキーの TypeError は "... on array"、偽なら "... in isset or empty"。
+fn has_role(roles: &Value, role: &Value, on_array: bool) -> Result<bool> {
     let key = match role {
         Value::Str(s) => match crate::serialized::numeric_key(s) {
             Some(i) => Key::Int(i),
@@ -1208,9 +1216,18 @@ fn has_role(roles: &Value, role: &Value) -> Result<bool> {
         Value::Float(f) => Key::Int(float_to_int(*f)),
         Value::Null => Key::Str(Vec::new()),
         other => bail!(
-            "Uncaught TypeError: Cannot access offset of type {} in isset or empty",
-            type_name(other)
+            "Uncaught TypeError: Cannot access offset of type {} {}",
+            type_name(other),
+            if on_array {
+                "on array"
+            } else {
+                "in isset or empty"
+            }
         ),
+    };
+    // ロールがない（role_objects が空の配列）ときも、キーの型は先に確かめられる
+    let Value::Array(items) = roles else {
+        return Ok(false);
     };
     Ok(items.iter().any(|(k, _)| *k == key))
 }
@@ -1401,6 +1418,29 @@ fn table_charset(mut charsets: Vec<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn available_languages_by_version() {
+        let dir = std::env::temp_dir().join(format!("wpr-langs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in [
+            "ja.mo",
+            "de_DE.l10n.php",
+            "admin-ja.mo",
+            "ms-ja.mo",
+            "ja.l10n.php",
+        ] {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        let d = dir.to_str().unwrap();
+        // 6.5 から *.l10n.php も見る（同じ名前は 1 つにまとめる）
+        assert_eq!(
+            available_languages(d, true),
+            vec![b"ja".to_vec(), b"de_DE".to_vec()]
+        );
+        assert_eq!(available_languages(d, false), vec![b"ja".to_vec()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn wp_error_serializes_like_php() {

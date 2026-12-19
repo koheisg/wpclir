@@ -323,7 +323,38 @@ pub struct ColumnInfo {
 }
 
 /// strip_invalid_text_for_column がうまくいかなかったとき（WP_Error）
-struct WpError(String);
+struct WpError {
+    code: &'static str,
+    /// WordPress 5.9 より前は文言がない（""）
+    message: String,
+}
+
+/// WP_Error のオブジェクト（serialize したときの形）。`additional_data` は 5.6 からあるプロパティ。
+fn wp_error_object(e: &WpError, additional_data: bool) -> Value {
+    let mut props = vec![
+        (
+            Key::Str(b"errors".to_vec()),
+            Value::Array(vec![(
+                Key::Str(e.code.as_bytes().to_vec()),
+                Value::Array(vec![(
+                    Key::Int(0),
+                    Value::Str(e.message.clone().into_bytes()),
+                )]),
+            )]),
+        ),
+        (Key::Str(b"error_data".to_vec()), Value::Array(vec![])),
+    ];
+    if additional_data {
+        props.push((
+            Key::Str(b"\0*\0additional_data".to_vec()),
+            Value::Array(vec![]),
+        ));
+    }
+    Value::Object {
+        class: b"WP_Error".to_vec(),
+        props,
+    }
+}
 
 impl Options<'_> {
     /// wpdb::get_col_charset と get_col_length を options.option_value について調べる。
@@ -337,7 +368,10 @@ impl Options<'_> {
         {
             Ok(rows) if !rows.is_empty() => rows,
             _ => {
-                return Ok(Err(WpError("Could not retrieve table charset.".into())));
+                return Ok(Err(self.wp_error(
+                    "wpdb_get_table_charset_failure",
+                    "Could not retrieve table charset.",
+                )));
             }
         };
         let text = |row: &mysql::Row, name: &str| -> Option<String> {
@@ -399,8 +433,36 @@ impl Options<'_> {
         Ok(Ok(info))
     }
 
+    /// new WP_Error( $code, __( $message ) )。WordPress 5.9 より前は文言なし。
+    fn wp_error(&self, code: &'static str, message: &str) -> WpError {
+        WpError {
+            code,
+            message: if at_least(self.version, (5, 9)) {
+                message.into()
+            } else {
+                String::new()
+            },
+        }
+    }
+
     /// wpdb::strip_invalid_text_for_column( $wpdb->options, 'option_value', $value )
     fn strip_invalid_text(&mut self, value: Value) -> Result<Result<Value, WpError>> {
+        // 前の sanitize_option が返した WP_Error（5.9 より前）は、そのまま is_wp_error が真になる
+        if let Value::Object { class, props } = &value
+            && class == b"WP_Error"
+        {
+            let mut code: &'static str = "wpdb_strip_invalid_text_failure";
+            if let Some((_, Value::Array(errors))) = props.first()
+                && let Some((Key::Str(c), _)) = errors.first()
+                && c == b"wpdb_get_table_charset_failure"
+            {
+                code = "wpdb_get_table_charset_failure";
+            }
+            return Ok(Err(WpError {
+                code,
+                message: String::new(),
+            }));
+        }
         let Value::Str(s) = value else {
             return Ok(Ok(value));
         };
@@ -447,7 +509,10 @@ impl Options<'_> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
         {
-            return Ok(Err(WpError("Could not strip invalid text.".into())));
+            return Ok(Err(self.wp_error(
+                "wpdb_strip_invalid_text_failure",
+                "Could not strip invalid text.",
+            )));
         }
         let conn_charset: Option<String> =
             self.conn.query_first("SELECT @@character_set_connection")?;
@@ -463,18 +528,72 @@ impl Options<'_> {
                 "SELECT CONVERT( CONVERT( ? USING {convert_as} ) USING {conn_charset} ) AS x_option_value"
             ),
             // 何も問い合わせずに "SELECT " だけを送って失敗する（WordPress と同じ）
-            None => return Ok(Err(WpError("Could not strip invalid text.".into()))),
+            None => {
+                return Ok(Err(self.wp_error(
+                    "wpdb_strip_invalid_text_failure",
+                    "Could not strip invalid text.",
+                )));
+            }
         };
         let row: Option<Option<Vec<u8>>> = match self.conn.exec_first(sql, (s.clone(),)) {
             Ok(row) => row,
-            Err(_) => return Ok(Err(WpError("Could not strip invalid text.".into()))),
+            Err(_) => {
+                return Ok(Err(self.wp_error(
+                    "wpdb_strip_invalid_text_failure",
+                    "Could not strip invalid text.",
+                )));
+            }
         };
         Ok(match row {
             Some(Some(v)) => Ok(Value::Str(v)),
             // 結果が NULL のときは元の値のまま（isset が false）
             Some(None) => Ok(Value::Str(s)),
-            None => Err(WpError("Could not strip invalid text.".into())),
+            None => Err(self.wp_error(
+                "wpdb_strip_invalid_text_failure",
+                "Could not strip invalid text.",
+            )),
         })
+    }
+
+    /// esc_html が使う文字コード（htmlspecialchars に渡すもの, wp_check_invalid_utf8 が UTF-8 とみなすか）。
+    /// 6.6 からは _canonical_charset と is_utf8_charset。それより前は、htmlspecialchars には
+    /// 自動読み込みのオプション（wp_load_alloptions）の生の値を、UTF-8 の判定には get_option を使う。
+    fn esc_html_charset(&mut self) -> Result<(String, bool)> {
+        if at_least(self.version, (6, 6)) {
+            let charset = self.blog_charset()?;
+            let is_utf8 = charset == "UTF-8";
+            return Ok((charset, is_utf8));
+        }
+        let sql = format!(
+            "SELECT option_value FROM {} WHERE option_name = 'blog_charset' AND autoload = 'yes' LIMIT 1",
+            self.table
+        );
+        let raw: Option<Option<Vec<u8>>> = self.conn.query_first(sql)?;
+        let raw = String::from_utf8_lossy(&raw.flatten().unwrap_or_default()).into_owned();
+        let charset = if ["utf8", "utf-8", "UTF8"].contains(&raw.as_str()) {
+            "UTF-8".to_string()
+        } else {
+            raw
+        };
+        let value = self.get_option("blog_charset")?;
+        let list: [&[u8]; 4] = [b"utf8", b"utf-8", b"UTF8", b"UTF-8"];
+        let is_utf8 = if at_least(self.version, (5, 5)) {
+            matches!(&value, Value::Str(s) if list.contains(&s.as_slice()))
+        } else {
+            list.iter().any(|c| loose_eq_str(c, &value))
+        };
+        Ok((charset, is_utf8))
+    }
+
+    /// _wp_emoji_list( 'partials' ) のこの項目が、このバージョンにあるか
+    fn has_emoji(&self, partial: &str) -> bool {
+        match crate::html_tables::EMOJI_ADDED
+            .iter()
+            .find(|(e, _, _)| *e == partial)
+        {
+            None => true,
+            Some((_, since, backport)) => has_backport(self.version, backport.as_slice(), *since),
+        }
     }
 
     /// get_option( 'blog_charset' ) を option_blog_charset のフィルター（_canonical_charset）に通したもの
@@ -546,6 +665,7 @@ impl Options<'_> {
     /// sanitize_option( $option, $value )
     pub fn sanitize_option(&mut self, option: &str, value: Value) -> Result<Value> {
         let mut error: Option<String> = None;
+        let mut wp_error: Option<WpError> = None;
         let ver = self.version;
         // WordPress 5.5 で blacklist_keys から名前が変わった
         let keys_option = if at_least(ver, (5, 5)) {
@@ -618,7 +738,7 @@ impl Options<'_> {
                 if changed {
                     // 列に入らない文字があったら、絵文字を文字参照にしてからもう一度
                     let encoded = match &original {
-                        Value::Str(s) => match html::encode_emoji(s) {
+                        Value::Str(s) => match html::encode_emoji(s, &|p| self.has_emoji(p)) {
                             Some(e) => Value::Str(e),
                             None => Value::Null,
                         },
@@ -628,12 +748,23 @@ impl Options<'_> {
                 }
                 match stripped {
                     Err(e) => {
-                        error = Some(e.0);
+                        error = Some(e.message.clone());
+                        wp_error = Some(e);
                         Value::Null
                     }
                     Ok(v) => {
-                        let charset = self.blog_charset()?;
-                        Value::Str(html::esc_html(&to_string(&v)?, &charset))
+                        let (charset, is_utf8) = self.esc_html_charset()?;
+                        // 6.2〜6.8 の wp_check_invalid_utf8 は (string) にせず strlen に渡す
+                        let text = if at_least(ver, (6, 2)) && !at_least(ver, (6, 9)) {
+                            string_arg("strlen", "Argument #1 ($string)", &v)?
+                        } else {
+                            to_string(&v)?
+                        };
+                        let flavor = html::NormFlavor {
+                            numeric_first: at_least(ver, (6, 9)),
+                            nonzero_digit: at_least(ver, (7, 0)),
+                        };
+                        Value::Str(html::esc_html(&text, &charset, is_utf8, flavor))
                     }
                 }
             }
@@ -641,7 +772,8 @@ impl Options<'_> {
             "date_format" | "time_format" | "mailserver_url" | "mailserver_login"
             | "mailserver_pass" | "upload_path" => match self.strip_invalid_text(value)? {
                 Err(e) => {
-                    error = Some(e.0);
+                    error = Some(e.message.clone());
+                    wp_error = Some(e);
                     Value::Null
                 }
                 Ok(v) => {
@@ -658,7 +790,8 @@ impl Options<'_> {
 
             "admin_email" | "new_admin_email" => match self.strip_invalid_text(value)? {
                 Err(e) => {
-                    error = Some(e.0);
+                    error = Some(e.message.clone());
+                    wp_error = Some(e);
                     Value::Null
                 }
                 Ok(v) => {
@@ -683,7 +816,8 @@ impl Options<'_> {
 
             "siteurl" | "home" => match self.strip_invalid_text(value)? {
                 Err(e) => {
-                    error = Some(e.0);
+                    error = Some(e.message.clone());
+                    wp_error = Some(e);
                     Value::Null
                 }
                 Ok(v) => {
@@ -707,7 +841,8 @@ impl Options<'_> {
             "permalink_structure" | "category_base" | "tag_base" | "wp_random_base" => {
                 let v = match self.strip_invalid_text(value)? {
                     Err(e) => {
-                        error = Some(e.0);
+                        error = Some(e.message.clone());
+                        wp_error = Some(e);
                         Value::Null
                     }
                     Ok(v) => {
@@ -819,7 +954,8 @@ impl Options<'_> {
 
             "illegal_names" => match self.strip_invalid_text(value)? {
                 Err(e) => {
-                    error = Some(e.0);
+                    error = Some(e.message.clone());
+                    wp_error = Some(e);
                     Value::Null
                 }
                 Ok(v) => {
@@ -839,7 +975,8 @@ impl Options<'_> {
             "limited_email_domains" | "banned_email_domains" => {
                 match self.strip_invalid_text(value)? {
                     Err(e) => {
-                        error = Some(e.0);
+                        error = Some(e.message.clone());
+                        wp_error = Some(e);
                         Value::Null
                     }
                     Ok(v) => {
@@ -871,7 +1008,8 @@ impl Options<'_> {
             o if o == "moderation_keys" || o == keys_option => {
                 match self.strip_invalid_text(value)? {
                     Err(e) => {
-                        error = Some(e.0);
+                        error = Some(e.message.clone());
+                        wp_error = Some(e);
                         Value::Null
                     }
                     Ok(v) => {
@@ -890,7 +1028,14 @@ impl Options<'_> {
             _ => value,
         };
 
-        if error.is_some() {
+        if let Some(message) = error {
+            // WordPress 5.9 より前は strip_invalid_text の WP_Error に文言がなく、
+            // ! empty( $error ) が偽になるので、WP_Error のオブジェクトがそのまま値になる
+            if message.is_empty()
+                && let Some(e) = &wp_error
+            {
+                return Ok(wp_error_object(e, at_least(ver, (5, 6))));
+            }
             // うまくいかなければ、いま入っている値に戻す
             return self.get_option(option);
         }
@@ -1256,6 +1401,27 @@ fn table_charset(mut charsets: Vec<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wp_error_serializes_like_php() {
+        // php -r の serialize( $e ) と同じ
+        let e = WpError {
+            code: "wpdb_strip_invalid_text_failure",
+            message: String::new(),
+        };
+        assert_eq!(
+            crate::serialized::serialize(&wp_error_object(&e, true)),
+            b"O:8:\"WP_Error\":3:{s:6:\"errors\";a:1:{s:31:\"wpdb_strip_invalid_text_failure\";a:1:{i:0;s:0:\"\";}}s:10:\"error_data\";a:0:{}s:18:\"\0*\0additional_data\";a:0:{}}"
+        );
+        let e = WpError {
+            code: "wpdb_get_table_charset_failure",
+            message: String::new(),
+        };
+        assert_eq!(
+            crate::serialized::serialize(&wp_error_object(&e, false)),
+            b"O:8:\"WP_Error\":2:{s:6:\"errors\";a:1:{s:30:\"wpdb_get_table_charset_failure\";a:1:{i:0;s:0:\"\";}}s:10:\"error_data\";a:0:{}}"
+        );
+    }
 
     #[test]
     fn loose_eq_str_like_php8() {

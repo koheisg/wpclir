@@ -420,7 +420,7 @@ fn valid_unicode(i: u64) -> bool {
 }
 
 /// wp_kses_normalize_entities( $content, 'html' )（以前からある正規表現版）
-pub fn kses_normalize_entities(content: &[u8]) -> Vec<u8> {
+pub fn kses_normalize_entities(content: &[u8], flavor: NormFlavor) -> Vec<u8> {
     // & を &amp; にする
     let mut s = Vec::with_capacity(content.len());
     for &c in content {
@@ -430,9 +430,93 @@ pub fn kses_normalize_entities(content: &[u8]) -> Vec<u8> {
             s.push(c);
         }
     }
-    let s = replace_amp_refs(&s, decimal_ref);
-    let s = replace_amp_refs(&s, hex_ref);
-    replace_amp_refs(&s, named_ref)
+    let (dec, hex): (RefFn, RefFn) = if flavor.nonzero_digit {
+        (decimal_ref, hex_ref)
+    } else {
+        (decimal_ref_old, hex_ref_old)
+    };
+    if flavor.numeric_first {
+        let s = replace_amp_refs(&s, dec);
+        let s = replace_amp_refs(&s, hex);
+        replace_amp_refs(&s, named_ref)
+    } else {
+        let s = replace_amp_refs(&s, named_ref);
+        let s = replace_amp_refs(&s, dec);
+        replace_amp_refs(&s, hex)
+    }
+}
+
+/// WordPress のバージョンによる wp_kses_normalize_entities の違い
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NormFlavor {
+    /// 数値の文字参照を名前の文字参照より先に直す（6.9 から）
+    pub numeric_first: bool,
+    /// 数値の最初の桁が 0 でない（/&amp;#(0*[1-9][0-9]{0,6});/、7.0 から）
+    pub nonzero_digit: bool,
+}
+
+impl NormFlavor {
+    #[cfg(test)]
+    pub const LATEST: NormFlavor = NormFlavor {
+        numeric_first: true,
+        nonzero_digit: true,
+    };
+}
+
+/// 0* のあとに桁が続く形（7.0 より前の /&amp;#(0*[0-9]{1,7});/ と /&amp;#[Xx](0*[0-9A-Fa-f]{1,6});/）。
+/// 0 を除いた桁が `max` 個までで、すぐ後ろが ; のときに桁の並び全体を返す。
+fn old_digits(body: &[u8], is_digit: fn(&u8) -> bool, max: usize) -> Option<&[u8]> {
+    let run = body.iter().take_while(|c| is_digit(c)).count();
+    if run == 0 || body.get(run) != Some(&b';') {
+        return None;
+    }
+    let zeros = body[..run].iter().take_while(|&&c| c == b'0').count();
+    // 全部 0 なら、最後の 1 桁を [0-9]{1,7} が取る
+    if run - zeros > max {
+        return None;
+    }
+    Some(&body[..run])
+}
+
+/// /&amp;#(0*[0-9]{1,7});/ と wp_kses_normalize_entities2（7.0 より前）
+fn decimal_ref_old(s: &[u8]) -> Option<(usize, Vec<u8>)> {
+    if s.first() != Some(&b'#') {
+        return None;
+    }
+    let all = old_digits(&s[1..], u8::is_ascii_digit, 7)?;
+    let len = 1 + all.len() + 1;
+    // empty( $matches[1] )：'0' だけなら消す
+    if all == b"0" {
+        return Some((len, Vec::new()));
+    }
+    let text = std::str::from_utf8(all).ok()?;
+    let value: u64 = text.parse().ok()?;
+    let rep = if valid_unicode(value) {
+        format!("&#{:0>3};", text.trim_start_matches('0'))
+    } else {
+        format!("&amp;#{text};")
+    };
+    Some((len, rep.into_bytes()))
+}
+
+/// /&amp;#[Xx](0*[0-9A-Fa-f]{1,6});/ と wp_kses_normalize_entities3（7.0 より前）
+fn hex_ref_old(s: &[u8]) -> Option<(usize, Vec<u8>)> {
+    if s.first() != Some(&b'#') || !matches!(s.get(1), Some(b'x' | b'X')) {
+        return None;
+    }
+    let all = old_digits(&s[2..], u8::is_ascii_hexdigit, 6)?;
+    let len = 2 + all.len() + 1;
+    if all == b"0" {
+        return Some((len, Vec::new()));
+    }
+    let text = std::str::from_utf8(all).ok()?;
+    let value = u64::from_str_radix(text, 16).ok()?;
+    let rep = if valid_unicode(value) {
+        format!("&#x{};", text.trim_start_matches('0'))
+    } else {
+        format!("&amp;#x{text};")
+    };
+    Some((len, rep.into_bytes()))
 }
 
 /// "&amp;" のあとを読んで、（読んだバイト数, 置き換え）を返す関数
@@ -550,11 +634,11 @@ fn named_ref(s: &[u8]) -> Option<(usize, Vec<u8>)> {
 
 // ---------------------------------------------------------------- esc_html
 
-/// esc_html。$text はもう文字列にしてあるもの。charset は get_option( 'blog_charset' ) を
-/// フィルター（_canonical_charset）に通したもの。
-pub fn esc_html(text: &[u8], charset: &str) -> Vec<u8> {
+/// esc_html。$text はもう文字列にしてあるもの。
+/// - `charset`: _wp_specialchars が htmlspecialchars に渡す文字コード
+/// - `is_utf8`: wp_check_invalid_utf8 がサイトを UTF-8 とみなすか
+pub fn esc_html(text: &[u8], charset: &str, is_utf8: bool, flavor: NormFlavor) -> Vec<u8> {
     // wp_check_invalid_utf8：サイトが UTF-8 で、正しい UTF-8 でなければ空にする
-    let is_utf8 = charset.eq_ignore_ascii_case("UTF-8") || charset.eq_ignore_ascii_case("UTF8");
     if text.is_empty() || (is_utf8 && std::str::from_utf8(text).is_err()) {
         return Vec::new();
     }
@@ -565,7 +649,7 @@ pub fn esc_html(text: &[u8], charset: &str) -> Vec<u8> {
     {
         return text.to_vec();
     }
-    let normalized = kses_normalize_entities(text);
+    let normalized = kses_normalize_entities(text, flavor);
     htmlspecialchars_no_double(&normalized, charset)
 }
 
@@ -599,9 +683,10 @@ fn decode_hex_entities(s: &str) -> Vec<u8> {
 /// wp_encode_emoji。絵文字の文字そのものを正規表現にして置き換えるので、正規表現として
 /// 作れない並び（"*" で始まるもの）があれば PHP は null を返す。いまの表にはそういう並びは
 /// ないが、同じ動きにしておく（None）。
-pub fn encode_emoji(content: &[u8]) -> Option<Vec<u8>> {
+/// `present` は、その項目がこのバージョンの表にあるか（項目はどれも 1 文字なので、順番は結果に効かない）。
+pub fn encode_emoji(content: &[u8], present: &dyn Fn(&str) -> bool) -> Option<Vec<u8>> {
     let mut content = content.to_vec();
-    for partial in EMOJI_PARTIALS {
+    for partial in EMOJI_PARTIALS.iter().filter(|p| present(p)) {
         let ch = decode_hex_entities(partial);
         if ch.is_empty() || !contains(&content, &ch) {
             continue;
@@ -838,6 +923,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn normalize_entities_by_version() {
+        // 期待値は 6.8 と 6.9 の書き方を写した php -r の結果（名前は amp と copy だけ許す表で確かめたが、
+        // ここに出る名前は amp だけ）
+        let input = b"&amp;#59; &#0; &#x0; &#0000; &#00000000065; &#x0000041; &#12345678;";
+        let old = NormFlavor {
+            numeric_first: false,
+            nonzero_digit: false,
+        };
+        let mid = NormFlavor {
+            numeric_first: true,
+            nonzero_digit: false,
+        };
+        assert_eq!(
+            kses_normalize_entities(input, old),
+            b"&#059;   &amp;#0000; &#065; &#x41; &amp;#12345678;"
+        );
+        assert_eq!(
+            kses_normalize_entities(input, mid),
+            b"&amp;#59;   &amp;#0000; &#065; &#x41; &amp;#12345678;"
+        );
+        // 7.0 からは 0 だけの参照に触れない
+        assert_eq!(
+            kses_normalize_entities(b"&#0; &#x0;", NormFlavor::LATEST),
+            b"&amp;#0; &amp;#x0;"
+        );
+    }
+
+    #[test]
     fn strip_tags_like_php() {
         // 期待値は PHP 8.3 の strip_tags
         let cases: &[(&[u8], &[u8])] = &[
@@ -864,17 +977,17 @@ mod emoji_tests {
     #[test]
     fn encode_emoji_like_php() {
         // 期待値は PHP 8.3 で wp_encode_emoji と同じ処理をした結果
-        let got = super::encode_emoji("絵文字 😀 と 👨‍👩‍👧 #️⃣ ©️ 🇯🇵".as_bytes()).unwrap();
+        let got = super::encode_emoji("絵文字 😀 と 👨‍👩‍👧 #️⃣ ©️ 🇯🇵".as_bytes(), &|_| true).unwrap();
         assert_eq!(
             String::from_utf8(got).unwrap(),
             "絵文字 &#x1f600; と &#x1f468;&#x200d;&#x1f469;&#x200d;&#x1f467; #&#xfe0f;&#x20e3; ©&#xfe0f; &#x1f1ef;&#x1f1f5;"
         );
         assert_eq!(
-            super::encode_emoji("x *️⃣ y".as_bytes()).unwrap(),
+            super::encode_emoji("x *️⃣ y".as_bytes(), &|_| true).unwrap(),
             b"x *&#xfe0f;&#x20e3; y"
         );
         assert_eq!(
-            super::encode_emoji("x *\u{20e3} y".as_bytes()).unwrap(),
+            super::encode_emoji("x *\u{20e3} y".as_bytes(), &|_| true).unwrap(),
             b"x *&#x20e3; y"
         );
     }

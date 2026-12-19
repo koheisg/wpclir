@@ -10,6 +10,7 @@ use crate::html;
 use crate::options::Options;
 use crate::output;
 use crate::serialized::{Key, Value};
+use crate::timezones::TIMEZONES;
 use crate::url;
 use anyhow::{Result, bail};
 use mysql::prelude::Queryable;
@@ -486,6 +487,62 @@ impl Options<'_> {
         Ok(html::canonical_charset(&s))
     }
 
+    /// get_available_languages() と、wp-config.php の WPLANG（マルチサイトでなく、'' と en_US 以外のとき）
+    fn allowed_languages(&mut self) -> Result<Vec<Vec<u8>>> {
+        use crate::constants::{Const, Constants};
+        let Some(path) = self.config_path.clone() else {
+            return Ok(Vec::new());
+        };
+        let consts = Constants::load(&path);
+        let string_const = |name: &str| -> Result<Option<String>> {
+            match consts.get(name) {
+                None => Ok(None),
+                Some(c) => match c.as_php_string() {
+                    Some(s) => Ok(Some(s)),
+                    None => bail!(
+                        "wp-config.php の {name} を読めません（{c:?}）。文字列で書いてください"
+                    ),
+                },
+            }
+        };
+        let abspath = string_const("ABSPATH")?.unwrap_or_default();
+        let lang_dir = match string_const("WP_LANG_DIR")? {
+            Some(d) => d,
+            None => {
+                // wp_set_lang_dir
+                let content = string_const("WP_CONTENT_DIR")?
+                    .unwrap_or_else(|| format!("{abspath}wp-content"));
+                let content_langs = format!("{content}/languages");
+                let core_langs = format!("{abspath}wp-includes/languages");
+                if std::path::Path::new(&content_langs).is_dir()
+                    || !std::path::Path::new(&core_langs).is_dir()
+                {
+                    content_langs
+                } else {
+                    core_langs
+                }
+            }
+        };
+        let mut langs = available_languages(&lang_dir);
+        // is_multisite()
+        let multisite = match consts.get("MULTISITE") {
+            Some(c) => !matches!(c.as_php_string().as_deref(), Some("" | "0")),
+            None => ["SUBDOMAIN_INSTALL", "VHOST", "SUNRISE"]
+                .iter()
+                .any(|n| consts.get(n).is_some()),
+        };
+        // '' !== WPLANG && 'en_US' !== WPLANG は型も比べるので、文字列でない WPLANG も足される。
+        // ただし in_array( ..., true ) で文字列の値と同じになることはないので、文字列だけ見ればよい
+        if !multisite
+            && let Some(Const::Str(w)) = consts.get("WPLANG")
+            && !w.is_empty()
+            && w != "en_US"
+        {
+            langs.push(w.clone().into_bytes());
+        }
+        Ok(langs)
+    }
+
     /// sanitize_option( $option, $value )
     pub fn sanitize_option(&mut self, option: &str, value: Value) -> Result<Value> {
         let mut error: Option<String> = None;
@@ -649,6 +706,38 @@ impl Options<'_> {
                 v
             }
 
+            "WPLANG" => {
+                let allowed = self.allowed_languages()?;
+                let ok = matches!(&value, Value::Str(s) if allowed.iter().any(|a| a == s));
+                if !ok && !php_empty_value(&value) {
+                    // 入っていない言語なら、いまの値のまま
+                    self.get_option(option)?
+                } else {
+                    value
+                }
+            }
+
+            "timezone_string" => {
+                let ok =
+                    matches!(&value, Value::Str(s) if TIMEZONES.iter().any(|t| t.as_bytes() == s));
+                if !ok && !php_empty_value(&value) {
+                    error = Some("The timezone you have entered is not valid. Please select a valid timezone.".into());
+                }
+                value
+            }
+
+            "default_role" => {
+                let roles_key = format!("{}user_roles", self.prefix);
+                let roles = self.get_option(&roles_key)?;
+                if !has_role(&roles, &value)?
+                    && has_role(&roles, &Value::Str(b"subscriber".to_vec()))?
+                {
+                    Value::Str(b"subscriber".to_vec())
+                } else {
+                    value
+                }
+            }
+
             "blog_charset" => match value {
                 Value::Str(s) => Value::Str(
                     s.into_iter()
@@ -753,6 +842,85 @@ impl Options<'_> {
         }
         Ok(value)
     }
+}
+
+/// get_available_languages( $dir )：*.mo と *.l10n.php の名前から、continents-cities、ms-、admin- で
+/// 始まるものを除く。glob の "*" は "." で始まる名前に合わない。
+fn available_languages(dir: &str) -> Vec<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = format!("{}/", dir.trim_end_matches('/'));
+    let mut names: Vec<Vec<u8>> = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().as_bytes().to_vec())
+            .filter(|n| !n.starts_with(b"."))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    names.sort();
+    let mut files: Vec<Vec<u8>> = names
+        .iter()
+        .filter(|n| n.ends_with(b".mo"))
+        .cloned()
+        .collect();
+    files.extend(names.iter().filter(|n| n.ends_with(b".l10n.php")).cloned());
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for f in files {
+        // basename( $f, '.mo' ) のあと basename( $f, '.l10n.php' )。名前全体が接尾辞なら削らない
+        let strip = |s: Vec<u8>, suffix: &[u8]| -> Vec<u8> {
+            if s.len() > suffix.len() && s.ends_with(suffix) {
+                s[..s.len() - suffix.len()].to_vec()
+            } else {
+                s
+            }
+        };
+        let name = strip(strip(f, b".mo"), b".l10n.php");
+        if name.starts_with(b"continents-cities")
+            || name.starts_with(b"ms-")
+            || name.starts_with(b"admin-")
+        {
+            continue;
+        }
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// PHP の empty()
+fn php_empty_value(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Bool(b) => !b,
+        Value::Int(i) => *i == 0,
+        Value::Float(f) => *f == 0.0,
+        Value::Str(s) => s.is_empty() || s == b"0",
+        Value::Array(a) => a.is_empty(),
+        _ => false,
+    }
+}
+
+/// get_role( $role ) があるか。$wp_roles->role_objects[ $role ] と同じくキーの型をそろえて探す。
+fn has_role(roles: &Value, role: &Value) -> Result<bool> {
+    let Value::Array(items) = roles else {
+        return Ok(false);
+    };
+    let key = match role {
+        Value::Str(s) => match crate::serialized::numeric_key(s) {
+            Some(i) => Key::Int(i),
+            None => Key::Str(s.clone()),
+        },
+        Value::Int(i) => Key::Int(*i),
+        Value::Bool(b) => Key::Int(*b as i64),
+        Value::Float(f) => Key::Int(float_to_int(*f)),
+        Value::Null => Key::Str(Vec::new()),
+        other => bail!(
+            "Uncaught TypeError: Cannot access offset of type {} in isset or empty",
+            type_name(other)
+        ),
+    };
+    Ok(items.iter().any(|(k, _)| *k == key))
 }
 
 /// str_replace

@@ -2,6 +2,7 @@
 
 mod commands;
 mod config;
+mod constants;
 mod db;
 mod formatter;
 mod html;
@@ -11,6 +12,7 @@ mod output;
 mod replace;
 mod sanitize;
 mod serialized;
+mod timezones;
 mod unicode_tables;
 mod url;
 

@@ -348,6 +348,7 @@ fn update(
     let version = wp_version(config_path);
     let mut conn = db::connect(cfg)?;
     let mut opts = Options::new(&mut conn, cfg, version)?;
+    opts.config_path = Some(config_path.to_path_buf());
 
     value = opts.sanitize_option(key, value)?;
     if ["siteurl", "home", "category_base", "tag_base"].contains(&key) {

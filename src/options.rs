@@ -23,6 +23,10 @@ pub struct Options<'a> {
     pub version: WpVersion,
     /// option_value 列の文字コードと長さ（sanitize_option で使う。最初に要ったときに調べる）
     pub column_info: Option<crate::sanitize::ColumnInfo>,
+    /// テーブル接頭辞（{prefix}user_roles を読むのに使う）
+    pub prefix: String,
+    /// wp-config.php の場所（WPLANG で languages フォルダを探すのに使う）
+    pub config_path: Option<std::path::PathBuf>,
 }
 
 /// 名前が変わったオプション（WordPress 5.5）
@@ -94,6 +98,8 @@ impl Options<'_> {
             table: db::table(cfg, "options")?,
             version,
             column_info: None,
+            prefix: cfg.table_prefix.clone(),
+            config_path: None,
         })
     }
 

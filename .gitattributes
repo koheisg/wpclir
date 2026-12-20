@@ -1,0 +1,2 @@
+crates/pcre2-sys/upstream/** linguist-vendored
+crates/pcre2-sys/src/bindings.rs linguist-generated

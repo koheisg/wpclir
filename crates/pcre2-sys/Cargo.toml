@@ -1,0 +1,13 @@
+[package]
+name = "wpclir-pcre2-sys"
+version = "0.1.0"
+edition = "2024"
+license = "Unlicense OR MIT"
+description = "Internal PCRE2 bindings with bundled PCRE2 10.50"
+links = "wpclir_pcre2"
+
+[dependencies]
+libc = "0.2.191"
+
+[build-dependencies]
+cc = { version = "1.0.73", features = ["parallel"] }

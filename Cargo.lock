@@ -1370,6 +1370,15 @@ dependencies = [
  "mysql",
  "regex",
  "serde_json",
+ "wpclir-pcre2-sys",
+]
+
+[[package]]
+name = "wpclir-pcre2-sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "libc",
 ]
 
 [[package]]

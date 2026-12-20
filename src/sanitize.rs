@@ -798,10 +798,10 @@ impl Options<'_> {
                         };
                         Value::Str(legacy.kses(&text)?)
                     } else {
-                        match html::kses_data_stripped(&text) {
+                        match crate::kses_html_api::kses_data(&text, self.url_flavor()) {
                             Some(t) => Value::Str(t),
                             None => bail!(
-                                "wpr はまだこの値を WordPress と同じに整えられません（制御文字を消すとタグになる部分があります）"
+                                "wpr はまだこの値を WordPress と同じに整えられません（ブロックの区切りに見えるコメントがあります）"
                             ),
                         }
                     }

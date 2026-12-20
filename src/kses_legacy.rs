@@ -15,7 +15,7 @@ use crate::url::{self, UrlFlavor};
 use anyhow::Result;
 
 /// $allowedtags（要素名, 許す属性）
-const ALLOWED_TAGS: &[(&str, &[&str])] = &[
+pub(crate) const ALLOWED_TAGS: &[(&str, &[&str])] = &[
     ("a", &["href", "title"]),
     ("abbr", &["title"]),
     ("acronym", &["title"]),
@@ -34,7 +34,7 @@ const ALLOWED_TAGS: &[(&str, &[&str])] = &[
 
 /// wp_kses_uri_attributes（5.1 から関数。$allowedtags の属性で入っているのは href と cite で、
 /// 5.0 までの $uris にも入っているので版の差はない）
-const URI_ATTRIBUTES: &[&str] = &[
+pub(crate) const URI_ATTRIBUTES: &[&str] = &[
     "action",
     "archive",
     "background",
@@ -601,7 +601,7 @@ fn tag_processor_attributes(attr: &[u8]) -> Option<Vec<RawAttr>> {
 }
 
 /// WP_HTML_Decoder::decode_attribute（7.0 と 7.1 で結果は同じ）
-fn decode_attribute(text: &[u8]) -> Vec<u8> {
+pub(crate) fn decode_attribute(text: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     let mut was_at = 0;
     let mut at = 0;

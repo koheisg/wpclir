@@ -4,8 +4,8 @@
 //! - htmlspecialchars（ENT_QUOTES、double_encode = false）
 //! - esc_html、_wp_specialchars、wp_check_invalid_utf8、wp_kses_normalize_entities
 //! - wp_encode_emoji
-//! - wp_kses_data のうち、strip_tags のあとの文字列に必要なところ（WordPress 7.2.0 の
-//!   HTML API 版 wp_kses。タグのない文字列では、文字参照を整えて < と > を逃がすだけになる）
+//! - WP_HTML_Decoder::read_character_reference と、7.2 の wp_kses の normalize_text
+//!   （wp_kses 本体は kses_html_api.rs）
 
 use crate::html_tables::{
     EMOJI_PARTIALS, HTML4_ENTITY_NAMES, HTML5_REFS, HTML5_SMALL_REFS, KSES_ENTITY_NAMES,
@@ -718,11 +718,15 @@ fn replace_all(hay: &[u8], needle: &[u8], rep: &[u8]) -> Vec<u8> {
     out
 }
 
-// ---------------------------------------------------------------- wp_kses_data（タグのない文字列）
+// ---------------------------------------------------------------- HTML API の文字参照（7.2 の wp_kses）
 
-/// WP_HTML_Decoder::read_character_reference( 'data', $text, $at )。
+/// WP_HTML_Decoder::read_character_reference( $context, $text, $at )。`attribute` が真なら 'attribute'。
 /// 読めたら（置き換える文字, 参照のバイト数）。
-fn read_character_reference(text: &[u8], at: usize) -> Option<(Vec<u8>, usize)> {
+pub(crate) fn read_character_reference(
+    text: &[u8],
+    at: usize,
+    attribute: bool,
+) -> Option<(Vec<u8>, usize)> {
     let length = text.len();
     if at + 1 >= length || text[at] != b'&' {
         return None;
@@ -782,27 +786,38 @@ fn read_character_reference(text: &[u8], at: usize) -> Option<(Vec<u8>, usize)> 
     }
     let rest = &text[name_at..];
     // WP_Token_Map::read_token：先頭 2 バイトのまとまりから、WordPress の並び順で最初に合うもの
+    let mut found = None;
     if length > 2 {
         let key = &rest[..2];
         if key.contains(&0) {
             return None;
         }
-        if let Some((name, rep)) = HTML5_REFS
+        found = HTML5_REFS
             .iter()
             .filter(|(name, _)| name.len() > 2 && &name[..2] == key)
-            .find(|(name, _)| rest.starts_with(name))
-        {
-            return Some((rep.to_vec(), 1 + name.len()));
-        }
+            .find(|(name, _)| rest.starts_with(name));
     }
-    HTML5_SMALL_REFS
-        .iter()
-        .find(|(name, _)| rest.starts_with(name))
-        .map(|(name, rep)| (rep.to_vec(), 1 + name.len()))
+    let (name, rep) = found.or_else(|| {
+        HTML5_SMALL_REFS
+            .iter()
+            .find(|(name, _)| rest.starts_with(name))
+    })?;
+    let after = name_at + name.len();
+    // 属性の中では、セミコロンなしの参照のあとに英数字か = が続くと戻さない
+    if attribute
+        && name.last() != Some(&b';')
+        && after < length
+        && (text[after].is_ascii_alphanumeric() || text[after] == b'=')
+    {
+        return None;
+    }
+    Some((rep.to_vec(), 1 + name.len()))
 }
 
-/// normalize_text( 'data', ... )。文字参照を整え、< と > を逃がす。
-fn normalize_text_data(html: &[u8]) -> Vec<u8> {
+/// normalize_text( $context, ... )。文字参照を整え、< と >（属性では " と ' も）を逃がす。
+/// 7.2 の wp_kses が呼ぶ範囲（テキストと、引用符で囲んだ属性値）では、参照が範囲の外まで
+/// 続くことはないので、範囲を切り出して渡せばよい。
+pub(crate) fn normalize_text(html: &[u8], attribute: bool) -> Vec<u8> {
     let end = html.len();
     let mut output = Vec::with_capacity(end);
     let mut at = 0;
@@ -812,7 +827,7 @@ fn normalize_text_data(html: &[u8]) -> Vec<u8> {
             break;
         };
         let next_at = at + off;
-        let Some((decoded, ref_length)) = read_character_reference(html, next_at) else {
+        let Some((decoded, ref_length)) = read_character_reference(html, next_at, attribute) else {
             output.extend_from_slice(&html[was_at..next_at]);
             output.extend_from_slice(b"&amp;");
             at = next_at + 1;
@@ -877,45 +892,12 @@ fn normalize_text_data(html: &[u8]) -> Vec<u8> {
         match c {
             b'<' => escaped.extend_from_slice(b"&lt;"),
             b'>' => escaped.extend_from_slice(b"&gt;"),
+            b'"' if attribute => escaped.extend_from_slice(b"&quot;"),
+            b'\'' if attribute => escaped.extend_from_slice(b"&apos;"),
             _ => escaped.push(c),
         }
     }
     escaped
-}
-
-/// wp_kses_data を、strip_tags を通したあとの文字列にかける（WordPress 7.2.0 の HTML API 版）。
-/// 制御文字を消したあとにタグの形が現れる（"<\x0bb>" が "<b>" になる）ときは、HTML の
-/// 構文解析まで移していないので None を返す。
-pub fn kses_data_stripped(content: &[u8]) -> Option<Vec<u8>> {
-    let content: Vec<u8> = content
-        .iter()
-        .copied()
-        .filter(|&c| !matches!(c, 0x01..=0x08 | 0x0b | 0x0c | 0x0e..=0x1f))
-        .collect();
-    let tag_like = content.windows(2).any(|w| {
-        w[0] == b'<' && (w[1].is_ascii_alphabetic() || matches!(w[1], b'/' | b'!' | b'?'))
-    });
-    if tag_like {
-        return None;
-    }
-    let text = normalize_text_data(&content);
-    // HTML の名前空間のテキストでは NUL を消し、改行を \n にそろえる
-    let mut out = Vec::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        match text[i] {
-            0 => {}
-            b'\r' => {
-                out.push(b'\n');
-                if text.get(i + 1) == Some(&b'\n') {
-                    i += 1;
-                }
-            }
-            c => out.push(c),
-        }
-        i += 1;
-    }
-    Some(out)
 }
 
 #[cfg(test)]

@@ -86,7 +86,7 @@ was reproduced with the official WordPress 7.2 distribution and WP-CLI 3.0.1
 - [x] PHP serialized values in `option get` output
 - [x] PHP serialized values in `search-replace`
 - [x] `option list` (table, csv, json, count, yaml, total_bytes, `--unserialize`)
-- [x] `option update` (plain and JSON values, `--autoload`; `sanitize_option` in progress: numbers, lists, HTML text, URLs, email, language, timezone and role done; differences between WordPress versions handled for the option API, `sanitize_option` itself, URLs, HTML escaping, emoji, language files, roles the older `wp_kses` before 7.2 (including the HTML API attribute reading in 7.0–7.1) and the HTML API `wp_kses` in 7.2 (including block delimiter comments and their JSON attributes); email checks are the same in every version)
+- [x] `option update` (plain and JSON values, `--autoload`; `sanitize_option` supports numbers, lists, HTML text, URLs, email, language, timezone and role; differences between WordPress versions handled for the option API, `sanitize_option` itself, URLs, HTML escaping, emoji, language files, roles the older `wp_kses` before 7.2 (including the HTML API attribute reading in 7.0–7.1) and the HTML API `wp_kses` in 7.2 (including block delimiter comments and their JSON attributes); email checks are the same in every version)
 - [ ] `post list` / `post get`
 - [x] `search-replace` (table arguments, `--all-tables-with-prefix`, `--all-tables`, `--dry-run`, `--skip-columns`, `--skip-tables`)
 - [ ] `search-replace --export`, `--regex`, multisite

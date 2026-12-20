@@ -93,6 +93,20 @@ was reproduced with the official WordPress 7.2 distribution and WP-CLI 3.0.1
 
 ## Development
 
+The regex replacement engine is implemented as a DB-independent module; the
+`--regex` CLI and database integration are not enabled yet. It statically builds
+bundled PCRE2 10.50 using a C compiler and archiver. The PCRE2 build itself
+uses no system PCRE2 package, CMake, pkg-config, or build-time download; the same
+bundled build is used by `cargo install --git`. Source provenance and licenses are recorded in
+[crates/pcre2-sys](crates/pcre2-sys/README.md).
+
+Compatibility is tested against PHP 8.5 / WP-CLI's `SearchReplacer`. Unlike PHP
+8.5.11, the engine checks UTF-8 even when enabled by `(*UTF)` and rejects `\C` in
+UTF mode, following the corrected PHP implementation. Some such inputs crash
+that older PHP reference process; `wpr` returns an error instead. Match and depth
+limits use PHP defaults (1,000,000 and 100,000); PHP-specific ini settings and
+plugin changes to regex locale are not loaded.
+
 ```sh
 cargo test
 ```

@@ -881,6 +881,221 @@ fn may_be_block_delimiter(comment: &[u8]) -> bool {
     r.starts_with(b"wp:")
 }
 
+/// WP_Block_Processor の区切り種別（OPENER / CLOSER / VOID）。
+/// 閉じフラグ（`/`）と自己完結フラグ（`/-->`）の両方があるときは仕様どおり Void になる。
+#[allow(dead_code)] // ステップ 3 で kses_data に接続するときに外す
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BlockDelimiterType {
+    Opener,
+    Closer,
+    Void,
+}
+
+/// 1 つの HTML コメントから WP_Block_Processor が認識するブロック区切り。
+#[allow(dead_code)] // ステップ 3 で kses_data に接続するときに外す
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct BlockDelimiter<'a> {
+    /// 入力中の名前部分（名前空間ありなら "ns/name"、なければ "name"）。ASCII のみ。
+    raw_type: &'a str,
+    delimiter_type: BlockDelimiterType,
+    has_closing_flag: bool,
+    /// 属性 JSON の生スライス（"{...}"）。CLOSER に付いた JSON も解析結果としては保持する。
+    json_span: Option<&'a [u8]>,
+    /// 先頭から `-->` 直後までのバイト長
+    matched_len: usize,
+}
+
+#[allow(dead_code)] // ステップ 3 で kses_data に接続するときに外す
+impl<'a> BlockDelimiter<'a> {
+    /// WP_Block_Processor::get_block_type() と同じ完全名（暗黙の名前空間は "core/"）。
+    fn block_type(&self) -> String {
+        if self.raw_type.contains('/') {
+            self.raw_type.to_string()
+        } else {
+            format!("core/{}", self.raw_type)
+        }
+    }
+
+    /// wp_sanitize_html_kses が出力に使う短い名前（"core/" を省く）。
+    fn implicit_block_type(&self) -> &'a str {
+        self.raw_type.strip_prefix("core/").unwrap_or(self.raw_type)
+    }
+
+    /// WP_Block_Processor::opens_block()（!is_html() のとき）と同じ。
+    fn opens_block(&self) -> bool {
+        self.delimiter_type != BlockDelimiterType::Closer
+    }
+
+    /// WP_Block_Processor::allocate_and_return_parsed_attributes() の対象になる JSON スライス。
+    fn attributes_json(&self) -> Option<&'a [u8]> {
+        if self.delimiter_type == BlockDelimiterType::Closer {
+            None
+        } else {
+            self.json_span
+        }
+    }
+}
+
+/// WP_Block_Processor::find_html_comment_end( $comment_starting_at, $search_end )
+#[allow(dead_code)] // ステップ 3 で kses_data に接続するときに外す
+fn find_block_comment_end(text: &[u8], comment_starting_at: usize) -> usize {
+    let search_end = text.len();
+
+    let span_of_dashes = span(text, comment_starting_at + 2, |c| c == b'-');
+    if comment_starting_at + 2 + span_of_dashes < search_end
+        && text[comment_starting_at + 2 + span_of_dashes] == b'>'
+    {
+        return comment_starting_at + 2 + span_of_dashes + 1;
+    }
+
+    let mut now_at = comment_starting_at + 4;
+    while now_at < search_end {
+        let Some(dashes_at) = find_from(text, now_at, b"--") else {
+            return search_end;
+        };
+        let mut closer_must_be_at = dashes_at + 2 + span(text, dashes_at + 2, |c| c == b'-');
+        if closer_must_be_at < search_end && text[closer_must_be_at] == b'!' {
+            closer_must_be_at += 1;
+        }
+        if closer_must_be_at < search_end && text[closer_must_be_at] == b'>' {
+            return closer_must_be_at + 1;
+        }
+        now_at = closer_must_be_at;
+    }
+
+    search_end
+}
+
+#[allow(dead_code)] // ステップ 3 で kses_data に接続するときに外す
+fn is_block_name_char(c: u8) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_'
+}
+
+/// `new WP_Block_Processor( $comment )` に対して `$p->next_token() && ! $p->is_html()` が
+/// 真になるかどうかの判定と、そのときの区切り情報の取り出し。
+#[allow(dead_code)] // ステップ 3 で kses_data に接続するときに外す
+fn parse_block_delimiter(comment: &[u8]) -> Option<BlockDelimiter<'_>> {
+    let end = comment.len();
+    if !comment.starts_with(b"<!--") {
+        return None;
+    }
+
+    let opening_ws_at = 4;
+    if opening_ws_at >= end {
+        return None;
+    }
+    let opening_ws_len = span(comment, opening_ws_at, is_html_space);
+    let mut wp_prefix_at = opening_ws_at + opening_ws_len;
+    if wp_prefix_at >= end || opening_ws_len == 0 {
+        return None;
+    }
+
+    let has_closer = if comment[wp_prefix_at] == b'/' {
+        wp_prefix_at += 1;
+        true
+    } else {
+        false
+    };
+
+    if comment.get(wp_prefix_at..wp_prefix_at + 3) != Some(b"wp:") {
+        return None;
+    }
+
+    let namespace_at = wp_prefix_at + 3;
+    if namespace_at >= end || !comment[namespace_at].is_ascii_lowercase() {
+        return None;
+    }
+
+    let namespace_len = 1 + span(comment, namespace_at + 1, is_block_name_char);
+    let separator_at = namespace_at + namespace_len;
+    if separator_at >= end {
+        return None;
+    }
+
+    let (name_at, name_len) = if comment[separator_at] == b'/' {
+        let name_at = separator_at + 1;
+        if name_at >= end || !comment[name_at].is_ascii_lowercase() {
+            return None;
+        }
+        let name_len = 1 + span(comment, name_at + 1, is_block_name_char);
+        (name_at, name_len)
+    } else {
+        (namespace_at, namespace_len)
+    };
+
+    let after_name_ws_at = name_at + name_len;
+    if after_name_ws_at >= end {
+        return None;
+    }
+    let after_name_ws_len = span(comment, after_name_ws_at, is_html_space);
+    let json_at = after_name_ws_at + after_name_ws_len;
+    if json_at >= end || after_name_ws_len == 0 {
+        return None;
+    }
+
+    let has_json = comment[json_at] == b'{';
+    let after_comment_end = find_block_comment_end(comment, 0);
+    if after_comment_end >= end && !comment.ends_with(b"-->") && !comment.ends_with(b"--!>") {
+        return None;
+    }
+    if after_comment_end < 3 || comment[after_comment_end - 2] == b'!' {
+        return None;
+    }
+
+    let comment_closing_at = after_comment_end - 3;
+    let (has_void_flag, void_flag_len) =
+        if comment_closing_at > 0 && comment[comment_closing_at - 1] == b'/' {
+            (true, 1)
+        } else {
+            (false, 0)
+        };
+
+    let limit = comment_closing_at.saturating_sub(void_flag_len);
+    let json_span = if !has_json {
+        if after_name_ws_at + after_name_ws_len != limit {
+            return None;
+        }
+        None
+    } else {
+        let mut json_len = 0;
+        let mut after_json_ws_len = 0;
+        for char_at in (json_at + 1..limit).rev() {
+            let ch = comment[char_at];
+            if is_html_space(ch) {
+                after_json_ws_len += 1;
+            } else if ch == b'}' {
+                json_len = char_at - json_at + 1;
+                break;
+            } else {
+                return None;
+            }
+        }
+        if json_len == 0 || after_json_ws_len == 0 {
+            return None;
+        }
+        Some(&comment[json_at..json_at + json_len])
+    };
+
+    let delimiter_type = if has_void_flag {
+        BlockDelimiterType::Void
+    } else if has_closer {
+        BlockDelimiterType::Closer
+    } else {
+        BlockDelimiterType::Opener
+    };
+
+    let raw_type = std::str::from_utf8(&comment[namespace_at..name_at + name_len])
+        .expect("block type is ASCII");
+
+    Some(BlockDelimiter {
+        raw_type,
+        delimiter_type,
+        has_closing_flag: has_closer,
+        json_span,
+        matched_len: after_comment_end,
+    })
+}
+
 /// 許すタグの属性（なければ None）
 fn allowed_attributes(tag: &[u8]) -> Option<&'static [&'static str]> {
     ALLOWED_TAGS
@@ -1250,6 +1465,177 @@ mod tests {
         assert_eq!(run(b"<!-- x<y -->"), "<!-- x&lt;y -->");
         assert_eq!(run(b"<?php x ?>a<!x>b</ c>"), "ab</ c>");
         assert!(kses_data(b"<!-- wp:paragraph -->", UrlFlavor::LATEST).is_none());
+    }
+
+    #[test]
+    fn block_delimiter_basic_types_and_namespaces() {
+        let d = parse_block_delimiter(b"<!-- wp:paragraph -->").unwrap();
+        assert_eq!(d.delimiter_type, BlockDelimiterType::Opener);
+        assert!(!d.has_closing_flag);
+        assert!(d.opens_block());
+        assert_eq!(d.block_type(), "core/paragraph");
+        assert_eq!(d.implicit_block_type(), "paragraph");
+        assert_eq!(d.json_span, None);
+        assert_eq!(d.matched_len, 21);
+
+        let d = parse_block_delimiter(b"<!-- /wp:core/paragraph -->").unwrap();
+        assert_eq!(d.delimiter_type, BlockDelimiterType::Closer);
+        assert!(d.has_closing_flag);
+        assert!(!d.opens_block());
+        assert_eq!(d.block_type(), "core/paragraph");
+        assert_eq!(d.implicit_block_type(), "paragraph");
+
+        let d = parse_block_delimiter(b"<!-- wp:my-ns_1/card_2 /-->").unwrap();
+        assert_eq!(d.delimiter_type, BlockDelimiterType::Void);
+        assert!(!d.has_closing_flag);
+        assert!(d.opens_block());
+        assert_eq!(d.block_type(), "my-ns_1/card_2");
+        assert_eq!(d.implicit_block_type(), "my-ns_1/card_2");
+
+        // 閉じフラグと自己完結フラグの両方があるときは Void 扱い
+        let d = parse_block_delimiter(b"<!-- /wp:spacer {\"h\":1} /-->").unwrap();
+        assert_eq!(d.delimiter_type, BlockDelimiterType::Void);
+        assert!(d.has_closing_flag);
+        assert!(d.opens_block());
+        assert_eq!(d.attributes_json(), Some(&b"{\"h\":1}"[..]));
+
+        // 名前の中に "--" を含んでも、後続が ">" / "!" でなければ終端にならない
+        let d = parse_block_delimiter(b"<!-- wp:a--b/c--d -->").unwrap();
+        assert_eq!(d.block_type(), "a--b/c--d");
+    }
+
+    #[test]
+    fn block_delimiter_whitespace_and_json_spans() {
+        // 5 種の HTML 空白（space, tab, ff, cr, lf）をすべて受け入れる
+        let d = parse_block_delimiter(b"<!-- \t\x0c\r\nwp:group\t\n{\"a\":1}\r\x0c /-->").unwrap();
+        assert_eq!(d.delimiter_type, BlockDelimiterType::Void);
+        assert_eq!(d.block_type(), "core/group");
+        assert_eq!(d.json_span, Some(&b"{\"a\":1}"[..]));
+
+        // 垂直タブ (0x0b) は HTML 空白ではない
+        assert!(parse_block_delimiter(b"<!--\x0bwp:paragraph -->").is_none());
+        assert!(parse_block_delimiter(b"<!-- wp:paragraph\x0b-->").is_none());
+        assert!(parse_block_delimiter(b"<!-- wp:paragraph {}\x0b-->").is_none());
+
+        // JSON 構文の妥当性は解析段階では検証しない（外側 { ... } を切り出すだけ）
+        let d = parse_block_delimiter(b"<!-- wp:p { not valid } } -->").unwrap();
+        assert_eq!(d.json_span, Some(&b"{ not valid } }"[..]));
+        assert_eq!(d.attributes_json(), Some(&b"{ not valid } }"[..]));
+
+        // CLOSER に JSON が付いても区切りとしてはマッチするが、属性 JSON としては無視する
+        let d = parse_block_delimiter(b"<!-- /wp:p {\"a\":1} -->").unwrap();
+        assert_eq!(d.delimiter_type, BlockDelimiterType::Closer);
+        assert_eq!(d.json_span, Some(&b"{\"a\":1}"[..]));
+        assert_eq!(d.attributes_json(), None);
+
+        // JSON 文字列中に "--" があっても "-->" でなければ継続する
+        let d = parse_block_delimiter(b"<!-- wp:p {\"a\":\"--\"} -->").unwrap();
+        assert_eq!(d.json_span, Some(&b"{\"a\":\"--\"}"[..]));
+
+        // 後続テキストがあっても先頭コメント分でマッチする
+        let d = parse_block_delimiter(b"<!-- wp:p -->tail").unwrap();
+        assert_eq!(d.matched_len, 13);
+    }
+
+    #[test]
+    fn block_delimiter_invalid_forms() {
+        let invalid: &[&[u8]] = &[
+            b"",
+            b"<!--",
+            b"<!-- ",
+            b"<!-- /",
+            b"<!-- wp:",
+            b"<!-- wp:a",
+            b"<!-- wp:a ",
+            b"<!-- wp:a/",
+            b" <!-- wp:a -->",
+            b"<!--wp:a -->",
+            b"<!-- wp:a-->",
+            b"<!-- wp:a/-->",
+            b"<!-- wp:a / -->",
+            b"<!-- wp:a {}-->",
+            b"<!-- wp:a {}/-->",
+            b"<!-- wp:a {} / -->",
+            b"<!-- wp:a { -->",
+            b"<!-- wp:a } -->",
+            b"<!-- wp:a foo -->",
+            b"<!-- wp:a {} foo -->",
+            b"<!-- wp:A -->",
+            b"<!-- wp:0a -->",
+            b"<!-- wp:-a -->",
+            b"<!-- wp:_a -->",
+            b"<!-- wp:/a -->",
+            b"<!-- wp:a/ -->",
+            b"<!-- wp:a/B -->",
+            b"<!-- wp:a/1b -->",
+            b"<!-- wp:a/b/c -->",
+            b"<!-- wp:a --!>",
+            b"<!-- wp:a --->",
+            b"<!-- wp:a {} --->",
+            b"<!-- wp:a {\"x\":\"-->\"} -->",
+            b"<!-- wp:a !-->",
+            b"<!-- / wp:a -->",
+            b"<!-- //wp:a -->",
+        ];
+        for case in invalid {
+            assert!(
+                parse_block_delimiter(case).is_none(),
+                "expected None for {:?}",
+                String::from_utf8_lossy(case)
+            );
+        }
+    }
+}
+
+/// PHP の WP_Block_Processor との突き合わせ用（cargo test -- --ignored block_delimiter_dump）。
+/// BLOCK_CASES の各行（JSON 文字列）を解析し、BLOCK_OUT に結果を 1 行ずつ書く。
+#[cfg(test)]
+mod block_dump {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn block_delimiter_dump() {
+        let cases = std::env::var("BLOCK_CASES").unwrap();
+        let out = std::env::var("BLOCK_OUT").unwrap();
+        let mut w = String::new();
+        for line in std::fs::read_to_string(cases).unwrap().lines() {
+            let bytes = if let Ok(s) = serde_json::from_str::<String>(line) {
+                s.into_bytes()
+            } else {
+                let arr: Vec<u8> = serde_json::from_str(line).unwrap();
+                arr
+            };
+            match parse_block_delimiter(&bytes) {
+                None => w.push_str("NONE\n"),
+                Some(d) => {
+                    let dtype = match d.delimiter_type {
+                        BlockDelimiterType::Opener => "opener",
+                        BlockDelimiterType::Closer => "closer",
+                        BlockDelimiterType::Void => "void",
+                    };
+                    let has_close = if d.has_closing_flag { 1 } else { 0 };
+                    let opens = if d.opens_block() { 1 } else { 0 };
+                    let json_hex = match d.json_span {
+                        Some(j) => {
+                            let mut h = String::with_capacity(j.len() * 2);
+                            for b in j {
+                                h.push_str(&format!("{b:02x}"));
+                            }
+                            h
+                        }
+                        None => "-".to_string(),
+                    };
+                    w.push_str(&format!(
+                        "{dtype}\t{}\t{}\t{has_close}\t{opens}\t{}\t{json_hex}\n",
+                        d.block_type(),
+                        d.implicit_block_type(),
+                        d.matched_len,
+                    ));
+                }
+            }
+        }
+        std::fs::write(out, w).unwrap();
     }
 }
 

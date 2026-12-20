@@ -16,6 +16,9 @@ mysql = { version = "28.0.4", default-features = false, features = ["minimal-rus
 regex = "1.13.2"
 serde_json = { version = "1", features = ["preserve_order"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [[bin]]
 name = "wpr"
 path = "src/main.rs"

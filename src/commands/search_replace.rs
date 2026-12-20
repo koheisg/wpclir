@@ -1,7 +1,8 @@
 //! wpr search-replace
 //!
 //! WP-CLI（search-replace-command v3.1.0）と同じ手順で置き換え、同じように数える。
-//! - 対象は WordPress 本体のテーブル（接頭辞つき）のうち、DB にあるもの。
+//! - 既定は WordPress 本体のテーブル。位置引数で絞り込み、--all-tables-with-prefix /
+//!   --all-tables で候補を広げる。ビューは書き換えず skipped (view) と出す。
 //! - text / varchar を含む型のカラムだけを見る。user_pass はいつも除く。
 //! - 主キーのないテーブルは「skipped」と出す。
 //! - カラムのどこかに `^[aiO]:[1-9]` で始まる値があれば、シリアライズ値として 1 行ずつ
@@ -26,6 +27,15 @@ pub struct SearchReplaceArgs {
     old: String,
     /// 置き換える文字列
     new: String,
+    /// 対象テーブル（複数可。ワイルドカードはシェルで展開されないよう引用する）
+    #[arg(value_name = "TABLE")]
+    tables: Vec<String>,
+    /// WordPress 本体以外も含め、設定された接頭辞の全テーブルを候補にする
+    #[arg(long)]
+    all_tables_with_prefix: bool,
+    /// 接頭辞に関係なく DB の全テーブルを候補にする（他の範囲指定より優先）
+    #[arg(long)]
+    all_tables: bool,
     /// 置き換えずに、置き換わる件数だけを数える
     #[arg(long)]
     dry_run: bool,
@@ -92,9 +102,18 @@ pub fn run(args: &SearchReplaceArgs, cfg: &WpConfig, config_path: &Path) -> Resu
     let mut report: Vec<[String; 4]> = Vec::new();
     let mut total: u64 = 0;
 
-    for table in core_tables(&mut conn, cfg)? {
+    for (table, table_type) in table_names(&mut conn, cfg, args)? {
         // fnmatch は空のパターンには何も一致しない
         if skip_tables.iter().any(|p| glob_match(p, &table)) {
+            continue;
+        }
+        if table_type == "VIEW" {
+            report.push([
+                table.clone(),
+                String::new(),
+                "skipped (view)".into(),
+                String::new(),
+            ]);
             continue;
         }
         let (primary_keys, columns) = describe(&mut conn, &table)?;
@@ -174,15 +193,57 @@ pub fn run(args: &SearchReplaceArgs, cfg: &WpConfig, config_path: &Path) -> Resu
     Ok(())
 }
 
-/// WordPress 本体のテーブルのうち、DB にあるもの（SHOW TABLES の順）。
-fn core_tables(conn: &mut Conn, cfg: &WpConfig) -> Result<Vec<String>> {
-    // 接頭辞の検査は db::table に任せる
-    let wanted: Vec<String> = CORE_TABLES
-        .iter()
-        .map(|t| db::table(cfg, t).map(|q| q.trim_matches('`').to_string()))
-        .collect::<Result<_>>()?;
-    let all: Vec<String> = conn.query("SHOW TABLES")?;
-    Ok(all.into_iter().filter(|t| wanted.contains(t)).collect())
+/// WP_CLI\Utils\wp_get_table_names と同じ順序で、候補を選んでから位置引数で絞る。
+/// all-tables > all-tables-with-prefix > 本体テーブル。位置引数だけでは範囲を広げない。
+fn table_names(
+    conn: &mut Conn,
+    cfg: &WpConfig,
+    args: &SearchReplaceArgs,
+) -> Result<Vec<(String, String)>> {
+    let tables: Vec<(String, String)> = if args.all_tables {
+        conn.query("SHOW FULL TABLES")?
+    } else if args.all_tables_with_prefix {
+        // _ と % はワイルドカードにしない。照合規則は DB の SHOW TABLES に任せる。
+        // SHOW ... LIKE はサーバー側の prepared statement の ? を受け付けない。
+        // db::connect は NO_BACKSLASH_ESCAPES を外しているので、ドライバーの SQL リテラル化を使う。
+        let pattern = mysql::Value::from(format!("{}%", esc_like(&cfg.table_prefix))).as_sql(false);
+        conn.query(format!("SHOW FULL TABLES LIKE {pattern}"))?
+    } else {
+        let wanted: Vec<String> = CORE_TABLES
+            .iter()
+            .map(|t| db::table(cfg, t).map(|q| q.trim_matches('`').to_string()))
+            .collect::<Result<_>>()?;
+        let all: Vec<(String, String)> = conn.query("SHOW FULL TABLES")?;
+        all.into_iter()
+            .filter(|(t, _)| wanted.contains(t))
+            .collect()
+    };
+    filter_table_names(tables, &args.tables)
+}
+
+fn filter_table_names(
+    tables: Vec<(String, String)>,
+    patterns: &[String],
+) -> Result<Vec<(String, String)>> {
+    if patterns.is_empty() {
+        return Ok(tables);
+    }
+    let selected: Vec<_> = tables
+        .into_iter()
+        .filter(|(table, _)| {
+            patterns.iter().any(|p| {
+                if p.contains(['*', '?']) {
+                    glob_match(p, table)
+                } else {
+                    p == table
+                }
+            })
+        })
+        .collect();
+    if selected.is_empty() {
+        bail!("Couldn't find any tables matching: {}", patterns.join(" "));
+    }
+    Ok(selected)
 }
 
 /// 主キーと、文字列のカラム（型名に text か varchar を含むもの）。
@@ -425,7 +486,42 @@ fn json_strip_quotes(s: &str) -> String {
     String::from_utf8_lossy(&crate::replace::json_strip_quotes(s.as_bytes())).into_owned()
 }
 
-/// fnmatch の * と ? だけを扱う簡易版。
+/// PHP 8.5 の起動時と同じ LC_CTYPE（C.UTF-8、なければ C）で POSIX fnmatch を使う。
+/// locale は呼び出しスレッドだけに設定し、グローバルな locale は変えない。
+#[cfg(unix)]
+fn glob_match(pattern: &str, s: &str) -> bool {
+    let (Ok(pattern), Ok(text)) = (std::ffi::CString::new(pattern), std::ffi::CString::new(s))
+    else {
+        return false;
+    };
+    // SAFETY: CString は呼び出し中生存し NUL 終端済み。newlocale の所有権はここで持ち、
+    // uselocale で元のスレッド locale を復元してから解放する。途中の Rust コードは panic しない。
+    unsafe {
+        let mut locale = libc::newlocale(
+            libc::LC_CTYPE_MASK,
+            c"C.UTF-8".as_ptr(),
+            std::ptr::null_mut(),
+        );
+        if locale.is_null() {
+            locale = libc::newlocale(libc::LC_CTYPE_MASK, c"C".as_ptr(), std::ptr::null_mut());
+        }
+        if locale.is_null() {
+            return false;
+        }
+        let previous = libc::uselocale(locale);
+        if previous.is_null() {
+            libc::freelocale(locale);
+            return false;
+        }
+        let matched = libc::fnmatch(pattern.as_ptr(), text.as_ptr(), 0) == 0;
+        libc::uselocale(previous);
+        libc::freelocale(locale);
+        matched
+    }
+}
+
+/// POSIX fnmatch のない環境では、従来どおり * と ? のみ対応する。
+#[cfg(not(unix))]
 fn glob_match(pattern: &str, s: &str) -> bool {
     fn rec(p: &[char], s: &[char]) -> bool {
         match (p.first(), s.first()) {
@@ -436,9 +532,10 @@ fn glob_match(pattern: &str, s: &str) -> bool {
             _ => false,
         }
     }
-    let p: Vec<char> = pattern.chars().collect();
-    let s: Vec<char> = s.chars().collect();
-    rec(&p, &s)
+    rec(
+        &pattern.chars().collect::<Vec<_>>(),
+        &s.chars().collect::<Vec<_>>(),
+    )
 }
 
 /// 端末に出すときの表（WP-CLI の Ascii 表と同じ形）。
@@ -506,6 +603,107 @@ mod tests {
         assert!(glob_match("wp_posts", "wp_posts"));
         assert!(!glob_match("wp_post", "wp_posts"));
         assert!(!glob_match("", "wp_posts"));
+    }
+
+    #[test]
+    fn table_arguments_preserve_database_order_and_do_not_expand_scope() {
+        let tables = ["wp_options", "wp_posts", "wp_users"]
+            .map(|s| (s.to_string(), "BASE TABLE".to_string()))
+            .to_vec();
+        let patterns = ["wp_users", "wp_post*", "wp_posts", "plugin_table"].map(String::from);
+        let selected = filter_table_names(tables.clone(), &patterns).unwrap();
+        assert_eq!(
+            selected
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["wp_posts", "wp_users"]
+        );
+        let error = filter_table_names(tables.clone(), &["plugin_table".into(), "missing*".into()])
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Couldn't find any tables matching: plugin_table missing*"
+        );
+        assert_eq!(filter_table_names(tables.clone(), &[]).unwrap(), tables);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn literal_table_names_and_wildcard_arguments_differ_like_wp_cli() {
+        let tables = ["wp_[a]", "wp_a", "wp_b"]
+            .map(|s| (s.to_string(), "BASE TABLE".to_string()))
+            .to_vec();
+        // * / ? がなければ [] やバックスラッシュも名前の一部。
+        let exact = filter_table_names(tables.clone(), &["wp_[a]".into()]).unwrap();
+        assert_eq!(exact[0].0, "wp_[a]");
+        let wildcard = filter_table_names(tables, &["wp_[ab]*".into()]).unwrap();
+        assert_eq!(
+            wildcard
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["wp_a", "wp_b"]
+        );
+    }
+
+    #[test]
+    fn table_scope_flags_parse_alongside_positionals() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([
+            "wpr",
+            "search-replace",
+            "old",
+            "new",
+            "wp_post*",
+            "--all-tables-with-prefix",
+            "wp_options",
+            "--all-tables",
+            "--dry-run",
+        ])
+        .unwrap();
+        let crate::Command::SearchReplace(args) = cli.command else {
+            panic!("search-replace");
+        };
+        assert_eq!(args.tables, ["wp_post*", "wp_options"]);
+        assert!(args.all_tables && args.all_tables_with_prefix && args.dry_run);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn glob_matches_php_brackets_and_escapes() {
+        for (pattern, text, expected) in [
+            ("wp_[op]*", "wp_posts", true),
+            ("wp_[!o]*", "wp_posts", true),
+            ("wp_[!p]*", "wp_posts", false),
+            ("wp_[a-z]*", "wp_posts", true),
+            ("wp_[[:digit:]]*", "wp_2posts", true),
+            (r"wp_\*", "wp_*", true),
+            (r"wp_\?", "wp_?", true),
+            ("wp_[]a]*", "wp_]x", true),
+            ("wp_[-a]*", "wp_-x", true),
+            ("wp_[a-]*", "wp_-x", true),
+            ("*", ".hidden/table\n", true),
+        ] {
+            assert_eq!(glob_match(pattern, text), expected, "{pattern:?} {text:?}");
+        }
+    }
+
+    /// PHP fnmatch とバイト単位で比較するための補助テスト。
+    #[test]
+    #[ignore]
+    fn table_glob_dump() {
+        let cases = std::fs::read_to_string(std::env::var("TABLE_GLOB_CASES").unwrap()).unwrap();
+        let mut out = String::new();
+        for line in cases.lines() {
+            let [pattern, text]: [String; 2] = serde_json::from_str(line).unwrap();
+            out.push_str(if glob_match(&pattern, &text) {
+                "1\n"
+            } else {
+                "0\n"
+            });
+        }
+        std::fs::write(std::env::var("TABLE_GLOB_OUT").unwrap(), out).unwrap();
     }
 
     #[test]

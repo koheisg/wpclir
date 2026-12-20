@@ -30,7 +30,32 @@ wpr --config /path/to/wp-config.php option get blogname --format=json
 # Replace a URL everywhere, including inside serialized values
 wpr search-replace 'http://example.com' 'https://example.com' --dry-run --skip-columns=guid
 wpr search-replace 'http://example.com' 'https://example.com' --skip-columns=guid
+
+# Restrict the default WordPress tables (quote wildcard patterns)
+wpr search-replace 'old' 'new' 'wp_post*' wp_options --dry-run
+
+# Include plugin tables with the configured prefix, or all tables in this database
+wpr search-replace 'old' 'new' --all-tables-with-prefix --dry-run
+wpr search-replace 'old' 'new' other_table --all-tables --dry-run
 ```
+
+### Search-replace table selection
+
+Without a scope flag, only existing WordPress core tables are candidates. Table
+arguments restrict that scope; they do not add plugin or unrelated tables.
+`--all-tables-with-prefix` includes every table with the configured prefix, and
+`--all-tables` includes every table in the configured database and takes precedence
+when both flags are present. Table arguments still restrict either scope.
+
+Multiple arguments form a union, retain database table order, and process each
+table once. If no argument matches, the command fails before replacing any data.
+`--skip-tables` is applied afterward. Views are reported as `skipped (view)`.
+
+On Unix, wildcard patterns use POSIX `fnmatch` with PHP 8.5's default locale
+(`C.UTF-8`, falling back to `C`), including `*`, `?`, bracket expressions, and
+backslash escapes. On other
+platforms, only `*` and `?` are supported. As in WP-CLI, table arguments are treated
+as patterns only when they contain `*` or `?`; otherwise they are literal names.
 
 ### Config file
 
@@ -49,6 +74,12 @@ Because `wpr` doesn't run WordPress, it skips plugin hooks and filters and does 
 touch the object cache (Redis, Memcached). After writing values, flush the object
 cache if your site uses one.
 
+`wpr search-replace` supports Japanese table names, including wildcard selection
+and writes. In WordPress 7.2, `wpdb` can extract an incomplete name from those
+queries, so WP-CLI's report and replacement counts can differ from `wpr`. This
+was reproduced with the official WordPress 7.2 distribution and WP-CLI 3.0.1
+(search-replace-command 3.1.0), using a normal WordPress installation.
+
 ## Roadmap
 
 - [x] `option get`
@@ -57,8 +88,8 @@ cache if your site uses one.
 - [x] `option list` (table, csv, json, count, yaml, total_bytes, `--unserialize`)
 - [x] `option update` (plain and JSON values, `--autoload`; `sanitize_option` in progress: numbers, lists, HTML text, URLs, email, language, timezone and role done; differences between WordPress versions handled for the option API, `sanitize_option` itself, URLs, HTML escaping, emoji, language files, roles the older `wp_kses` before 7.2 (including the HTML API attribute reading in 7.0–7.1) and the HTML API `wp_kses` in 7.2 (including block delimiter comments and their JSON attributes); email checks are the same in every version)
 - [ ] `post list` / `post get`
-- [x] `search-replace` (`--dry-run`, `--skip-columns`, `--skip-tables`)
-- [ ] `search-replace --export`, `--regex`, table arguments, multisite
+- [x] `search-replace` (table arguments, `--all-tables-with-prefix`, `--all-tables`, `--dry-run`, `--skip-columns`, `--skip-tables`)
+- [ ] `search-replace --export`, `--regex`, multisite
 
 ## Development
 

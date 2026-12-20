@@ -10,11 +10,11 @@
 //! PRE は出力されない。それでも、出力を打ち切る条件と、名前空間による読み方の違いは WordPress と
 //! 同じに追う。
 //!
-//! ブロックの区切りに見えるコメント（`<!-- wp:... -->`）は、WP_Block_Processor と属性の JSON の
-//! 書き直しまで移していないので None を返す。
+//! ブロック区切りコメントは属性を再帰的にサニタイズし、開いたままのブロックを閉じる。
 
 use crate::html::{normalize_text, read_character_reference};
 use crate::kses_legacy::{ALLOWED_TAGS, URI_ATTRIBUTES, decode_attribute};
+use crate::serialized::{Key, Value};
 use crate::url::{self, UrlFlavor};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -866,24 +866,8 @@ impl<'a> Tokenizer<'a> {
     }
 }
 
-/// WP_Block_Processor がブロックの区切りとして読むかもしれないコメント（"<!--" のあとに空白、
-/// "/" があってもよく、"wp:" が続く）。読むときだけ属性の書き直しが要るので、ここでは広めにとる。
-fn may_be_block_delimiter(comment: &[u8]) -> bool {
-    let rest = &comment[4..];
-    let ws = span(rest, 0, is_html_space);
-    if ws == 0 {
-        return false;
-    }
-    let mut r = &rest[ws..];
-    if r.first() == Some(&b'/') {
-        r = &r[1..];
-    }
-    r.starts_with(b"wp:")
-}
-
 /// WP_Block_Processor の区切り種別（OPENER / CLOSER / VOID）。
 /// 閉じフラグ（`/`）と自己完結フラグ（`/-->`）の両方があるときは仕様どおり Void になる。
-#[allow(dead_code)] // ステップ 3 で kses_data に接続するときに外す
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BlockDelimiterType {
     Opener,
@@ -892,7 +876,6 @@ enum BlockDelimiterType {
 }
 
 /// 1 つの HTML コメントから WP_Block_Processor が認識するブロック区切り。
-#[allow(dead_code)] // ステップ 3 で kses_data に接続するときに外す
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct BlockDelimiter<'a> {
     /// 入力中の名前部分（名前空間ありなら "ns/name"、なければ "name"）。ASCII のみ。
@@ -905,7 +888,6 @@ struct BlockDelimiter<'a> {
     matched_len: usize,
 }
 
-#[allow(dead_code)] // ステップ 3 で kses_data に接続するときに外す
 impl<'a> BlockDelimiter<'a> {
     /// WP_Block_Processor::get_block_type() と同じ完全名（暗黙の名前空間は "core/"）。
     fn block_type(&self) -> String {
@@ -928,16 +910,15 @@ impl<'a> BlockDelimiter<'a> {
 
     /// WP_Block_Processor::allocate_and_return_parsed_attributes() の対象になる JSON スライス。
     fn attributes_json(&self) -> Option<&'a [u8]> {
-        if self.delimiter_type == BlockDelimiterType::Closer {
-            None
-        } else {
+        if self.opens_block() {
             self.json_span
+        } else {
+            None
         }
     }
 }
 
 /// WP_Block_Processor::find_html_comment_end( $comment_starting_at, $search_end )
-#[allow(dead_code)] // ステップ 3 で kses_data に接続するときに外す
 fn find_block_comment_end(text: &[u8], comment_starting_at: usize) -> usize {
     let search_end = text.len();
 
@@ -966,14 +947,12 @@ fn find_block_comment_end(text: &[u8], comment_starting_at: usize) -> usize {
     search_end
 }
 
-#[allow(dead_code)] // ステップ 3 で kses_data に接続するときに外す
 fn is_block_name_char(c: u8) -> bool {
     c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_'
 }
 
 /// `new WP_Block_Processor( $comment )` に対して `$p->next_token() && ! $p->is_html()` が
 /// 真になるかどうかの判定と、そのときの区切り情報の取り出し。
-#[allow(dead_code)] // ステップ 3 で kses_data に接続するときに外す
 fn parse_block_delimiter(comment: &[u8]) -> Option<BlockDelimiter<'_>> {
     let end = comment.len();
     if !comment.starts_with(b"<!--") {
@@ -1096,6 +1075,282 @@ fn parse_block_delimiter(comment: &[u8]) -> Option<BlockDelimiter<'_>> {
     })
 }
 
+/// PHP の連想配列への代入。既存キーの位置を保持する。
+fn block_array_set(items: &mut Vec<(Key, Value)>, key: Key, value: Value) {
+    if let Some(entry) = items.iter_mut().find(|(k, _)| *k == key) {
+        entry.1 = value;
+    } else {
+        items.push((key, value));
+    }
+}
+
+fn block_key(s: Vec<u8>) -> Key {
+    crate::serialized::numeric_key(&s).map_or(Key::Str(s), Key::Int)
+}
+
+/// json_decode(..., 512, JSON_OBJECT_AS_ARRAY | JSON_INVALID_UTF8_SUBSTITUTE)。
+/// serde_json の既定の深さ 128 に制限されないよう、コンテナだけここで読む。
+struct BlockJson<'a> {
+    text: &'a [u8],
+    at: usize,
+}
+
+impl BlockJson<'_> {
+    fn ws(&mut self) {
+        self.at += span(self.text, self.at, |c| {
+            matches!(c, b' ' | b'\t' | b'\r' | b'\n')
+        });
+    }
+
+    fn string(&mut self) -> Option<Vec<u8>> {
+        let start = self.at;
+        if self.text.get(self.at) != Some(&b'"') {
+            return None;
+        }
+        self.at += 1;
+        while let Some(&c) = self.text.get(self.at) {
+            self.at += 1;
+            match c {
+                b'\\' => self.at += 1,
+                b'"' => {
+                    return serde_json::from_slice::<String>(&self.text[start..self.at])
+                        .ok()
+                        .map(String::into_bytes);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn value(&mut self, depth: usize) -> Option<Value> {
+        self.ws();
+        match *self.text.get(self.at)? {
+            b'{' | b'[' => {
+                // PHP はルートのコンテナも深さに含め、512 未満だけ許す。
+                if depth >= 511 {
+                    return None;
+                }
+                let object = self.text[self.at] == b'{';
+                let close = if object { b'}' } else { b']' };
+                self.at += 1;
+                self.ws();
+                let mut items = Vec::new();
+                if self.text.get(self.at) == Some(&close) {
+                    self.at += 1;
+                    return Some(Value::Array(items));
+                }
+                loop {
+                    self.ws();
+                    let key = if object {
+                        let key = block_key(self.string()?);
+                        self.ws();
+                        if self.text.get(self.at) != Some(&b':') {
+                            return None;
+                        }
+                        self.at += 1;
+                        key
+                    } else {
+                        Key::Int(items.len() as i64)
+                    };
+                    let value = self.value(depth + 1)?;
+                    block_array_set(&mut items, key, value);
+                    self.ws();
+                    match self.text.get(self.at)? {
+                        c if *c == close => {
+                            self.at += 1;
+                            break;
+                        }
+                        b',' => self.at += 1,
+                        _ => return None,
+                    }
+                }
+                Some(Value::Array(items))
+            }
+            b'"' => self.string().map(Value::Str),
+            _ => {
+                let start = self.at;
+                self.at += span(self.text, self.at, |c| {
+                    !matches!(c, b',' | b']' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+                });
+                let raw = &self.text[start..self.at];
+                match raw {
+                    b"null" => Some(Value::Null),
+                    b"true" => Some(Value::Bool(true)),
+                    b"false" => Some(Value::Bool(false)),
+                    _ => {
+                        static NUMBER: std::sync::OnceLock<regex::Regex> =
+                            std::sync::OnceLock::new();
+                        let number = NUMBER.get_or_init(|| {
+                            regex::Regex::new(
+                                r"\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\z",
+                            )
+                            .expect("JSON number syntax")
+                        });
+                        let raw = std::str::from_utf8(raw).ok()?;
+                        if !number.is_match(raw) {
+                            return None;
+                        }
+                        if !raw.contains(['.', 'e', 'E']) {
+                            if let Ok(n) = raw.parse::<i64>() {
+                                return Some(Value::Int(n));
+                            }
+                        }
+                        // PHP と同じく範囲外の整数も浮動小数点数にし、INF も保持する。
+                        raw.parse::<f64>().ok().map(Value::Float)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn decode_block_attributes(raw: &[u8]) -> Option<Value> {
+    // PHP は不正な UTF-8 シーケンスをバイトごとに U+FFFD へ置換する。
+    let mut text = String::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(s) => {
+                text.push_str(s);
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                text.push_str(std::str::from_utf8(&rest[..valid]).ok()?);
+                let bad = e.error_len().unwrap_or(rest.len() - valid);
+                for _ in 0..bad {
+                    text.push('�');
+                }
+                rest = &rest[valid + bad..];
+            }
+        }
+    }
+    let mut parser = BlockJson {
+        text: text.as_bytes(),
+        at: 0,
+    };
+    let value = parser.value(0)?;
+    parser.ws();
+    (parser.at == parser.text.len() && matches!(value, Value::Array(_))).then_some(value)
+}
+
+fn block_empty(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(false) => true,
+        Value::Int(n) => *n == 0,
+        Value::Float(n) => *n == 0.0,
+        Value::Str(s) => s.is_empty() || s == b"0",
+        Value::Array(a) => a.is_empty(),
+        _ => false,
+    }
+}
+
+/// filter_block_kses_value。foreach は元のエントリを走査し、書き込みは同じ配列へ行う。
+fn filter_block_attributes(value: Value, template_part: bool, url: UrlFlavor) -> Option<Value> {
+    match value {
+        Value::Str(s) => kses_data(&s, url).map(Value::Str),
+        Value::Array(mut items) => {
+            for (key, value) in items.clone() {
+                let filtered_key = match &key {
+                    Key::Str(s) => block_key(kses_data(s, url)?),
+                    key => key.clone(),
+                };
+                let mut value = filter_block_attributes(value, template_part, url)?;
+                if template_part
+                    && filtered_key == Key::Str(b"tagName".to_vec())
+                    && !block_empty(&value)
+                {
+                    let allowed = match &value {
+                        Value::Str(s) => allowed_attributes(s).is_some(),
+                        Value::Array(_) => return None, // PHP の Illegal offset type
+                        _ => false,
+                    };
+                    if !allowed {
+                        value = Value::Str(Vec::new());
+                    }
+                }
+                if filtered_key != key {
+                    items.retain(|(k, _)| *k != key);
+                }
+                block_array_set(&mut items, filtered_key, value);
+            }
+            Some(Value::Array(items))
+        }
+        value => Some(value),
+    }
+}
+
+/// PHP の JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE（U+2028/2029 はエスケープ）。
+fn block_json(value: &Value, out: &mut String) -> Option<()> {
+    match value {
+        Value::Array(items) => {
+            let list = items
+                .iter()
+                .enumerate()
+                .all(|(i, (k, _))| *k == Key::Int(i as i64));
+            out.push(if list { '[' } else { '{' });
+            for (i, (key, value)) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if !list {
+                    let key = match key {
+                        Key::Int(n) => n.to_string().into_bytes(),
+                        Key::Str(s) => s.clone(),
+                    };
+                    block_json(&Value::Str(key), out)?;
+                    out.push(':');
+                }
+                block_json(value, out)?;
+            }
+            out.push(if list { ']' } else { '}' });
+        }
+        Value::Str(s) => {
+            let s = std::str::from_utf8(s).ok()?;
+            out.push_str(
+                &serde_json::to_string(s)
+                    .ok()?
+                    .replace('\u{2028}', "\\u2028")
+                    .replace('\u{2029}', "\\u2029"),
+            );
+        }
+        value => out.push_str(&crate::output::json_encode(value)?),
+    }
+    Some(())
+}
+
+fn serialize_block_attributes(value: &Value) -> Vec<u8> {
+    let mut json = String::new();
+    if block_json(value, &mut json).is_none() {
+        return Vec::new();
+    }
+    // strtr は同時置換（生成したエスケープを再置換しない）。
+    let replacements: &[(&[u8], &[u8])] = &[
+        (b"\\\\", b"\\u005c"),
+        (b"--", b"\\u002d\\u002d"),
+        (b"<", b"\\u003c"),
+        (b">", b"\\u003e"),
+        (b"&", b"\\u0026"),
+        (b"\\\"", b"\\u0022"),
+    ];
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < json.len() {
+        if let Some((from, to)) = replacements
+            .iter()
+            .find(|(from, _)| json.as_bytes()[at..].starts_with(from))
+        {
+            out.extend_from_slice(to);
+            at += from.len();
+        } else {
+            out.push(json.as_bytes()[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
 /// 許すタグの属性（なければ None）
 fn allowed_attributes(tag: &[u8]) -> Option<&'static [&'static str]> {
     ALLOWED_TAGS
@@ -1105,7 +1360,7 @@ fn allowed_attributes(tag: &[u8]) -> Option<&'static [&'static str]> {
 }
 
 /// wp_kses_data( $content ) を 7.2.0 の wp_sanitize_html_kses で（許すタグは $allowedtags）。
-/// ブロックの区切りに見えるコメントがあれば None。
+/// template-part の tagName が配列で PHP の型エラーに相当する場合は None。
 pub fn kses_data(content: &[u8], url: UrlFlavor) -> Option<Vec<u8>> {
     // 古い版と同じく、使わない C0 制御文字を消す
     let html: Vec<u8> = content
@@ -1117,6 +1372,7 @@ pub fn kses_data(content: &[u8], url: UrlFlavor) -> Option<Vec<u8>> {
     let mut t = Tokenizer::new(html);
     let mut output: Vec<u8> = Vec::new();
     let mut template_depth = 0usize;
+    let mut open_blocks: Vec<String> = Vec::new();
     let mut input_special_newline_at: Option<usize> = None;
     // None は PHP_INT_MAX（異なる名前空間に入っていない）
     let mut foreign_content_starts_at: Option<usize> = None;
@@ -1245,11 +1501,51 @@ pub fn kses_data(content: &[u8], url: UrlFlavor) -> Option<Vec<u8>> {
                     let comment = &html[here_start..here_start + here_len];
                     let was_incorrectly_closed = comment[comment.len() - 2] == b'!';
                     if !was_incorrectly_closed {
-                        if may_be_block_delimiter(comment) {
-                            return None;
+                        let mut text = t.comment_text();
+                        if let Some(block) = parse_block_delimiter(comment) {
+                            debug_assert_eq!(block.matched_len, comment.len());
+                            debug_assert!(
+                                block.delimiter_type != BlockDelimiterType::Closer
+                                    || block.has_closing_flag
+                            );
+                            let name = block.implicit_block_type();
+                            match block.delimiter_type {
+                                BlockDelimiterType::Opener => open_blocks.push(name.to_string()),
+                                BlockDelimiterType::Closer => {
+                                    if open_blocks.pop().is_none() {
+                                        continue;
+                                    }
+                                }
+                                BlockDelimiterType::Void => {}
+                            }
+                            text = if block.delimiter_type == BlockDelimiterType::Closer {
+                                format!(" /wp:{name} ").into_bytes()
+                            } else {
+                                let attributes =
+                                    match block.attributes_json().and_then(decode_block_attributes)
+                                    {
+                                        Some(v) => Some(filter_block_attributes(
+                                            v,
+                                            block.block_type() == "core/template-part",
+                                            url,
+                                        )?),
+                                        None => None,
+                                    };
+                                let mut text = format!(" wp:{name} ").into_bytes();
+                                if let Some(attributes) = attributes.filter(|v| !block_empty(v)) {
+                                    text.extend_from_slice(&serialize_block_attributes(
+                                        &attributes,
+                                    ));
+                                    text.push(b' ');
+                                }
+                                if block.delimiter_type == BlockDelimiterType::Void {
+                                    text.push(b'/');
+                                }
+                                text
+                            };
                         }
                         output.extend_from_slice(b"<!--");
-                        for c in t.comment_text() {
+                        for c in text {
                             if c == b'<' {
                                 output.extend_from_slice(b"&lt;");
                             } else {
@@ -1332,6 +1628,9 @@ pub fn kses_data(content: &[u8], url: UrlFlavor) -> Option<Vec<u8>> {
     // 閉じていない異なる名前空間のところは捨てる（その中は書いていないので、長さは変わらない）
     if let Some(at) = foreign_content_starts_at {
         output.truncate(at);
+    }
+    for name in open_blocks.iter().rev() {
+        output.extend_from_slice(format!("<!-- /wp:{name} -->").as_bytes());
     }
     Some(output)
 }
@@ -1464,7 +1763,10 @@ mod tests {
     fn comments() {
         assert_eq!(run(b"<!-- x<y -->"), "<!-- x&lt;y -->");
         assert_eq!(run(b"<?php x ?>a<!x>b</ c>"), "ab</ c>");
-        assert!(kses_data(b"<!-- wp:paragraph -->", UrlFlavor::LATEST).is_none());
+        assert_eq!(
+            run(b"<!-- wp:paragraph -->"),
+            "<!-- wp:paragraph --><!-- /wp:paragraph -->"
+        );
     }
 
     #[test]
@@ -1585,6 +1887,132 @@ mod tests {
             );
         }
     }
+    // WordPress 7.2 / PHP 8.5 の wp_kses_data で確認した期待値。
+    #[test]
+    fn block_comment_normalization() {
+        assert_eq!(
+            run("<!-- wp:core/paragraph -->x".as_bytes()),
+            "<!-- wp:paragraph -->x<!-- /wp:paragraph -->"
+        );
+        assert_eq!(run("<!-- /wp:p -->x".as_bytes()), "x");
+        assert_eq!(
+            run("<!-- wp:p --><!-- wp:q --><!-- /wp:wrong -->".as_bytes()),
+            "<!-- wp:p --><!-- wp:q --><!-- /wp:wrong --><!-- /wp:p -->"
+        );
+        assert_eq!(
+            run("<!-- wp:p --><svg><!-- /wp:p --></svg>x".as_bytes()),
+            "<!-- wp:p -->x<!-- /wp:p -->"
+        );
+        assert_eq!(
+            run("<!-- wp:p --><svg><b>x".as_bytes()),
+            "<!-- wp:p --><!-- /wp:p -->"
+        );
+        assert_eq!(
+            run("<!-- wp:p --><template><!-- wp:q --></template>".as_bytes()),
+            "<!-- wp:p --><!-- /wp:p -->"
+        );
+        assert_eq!(
+            run("<!-- wp:core/p {bad} /-->".as_bytes()),
+            "<!-- wp:p /-->"
+        );
+        assert_eq!(run("<!-- wp:p{} -->".as_bytes()), "<!-- wp:p{} -->");
+        assert_eq!(run("<!-- /wp:p {} /-->".as_bytes()), "<!-- wp:p /-->");
+    }
+
+    // WordPress 7.2 / PHP 8.5 の wp_kses_data で確認した期待値。
+    #[test]
+    fn block_attribute_filtering() {
+        assert_eq!(
+            run("<!-- wp:p {\"<i>x</i>\":1,\"x\":2} /-->".as_bytes()),
+            "<!-- wp:p {\"\\u003ci\\u003ex\\u003c/i\\u003e\":1,\"x\":2} /-->"
+        );
+        assert_eq!(
+            run("<!-- wp:p {\"x\":2,\"<i>x</i>\":1} /-->".as_bytes()),
+            "<!-- wp:p {\"x\":2,\"\\u003ci\\u003ex\\u003c/i\\u003e\":1} /-->"
+        );
+        assert_eq!(
+            run("<!-- wp:p {\"<i>0</i>\":\"a\",\"0\":\"b\"} /-->".as_bytes()),
+            "<!-- wp:p {\"\\u003ci\\u003e0\\u003c/i\\u003e\":\"a\",\"0\":\"b\"} /-->"
+        );
+        assert_eq!(
+            run("<!-- wp:p {\"a\":{},\"b\":[{},[],true,null,1.0]} /-->".as_bytes()),
+            "<!-- wp:p {\"a\":[],\"b\":[[],[],true,null,1]} /-->"
+        );
+        assert_eq!(run("<!-- wp:p {\"a\":\"<a href=\\\"javascript:x\\\">x</a>\",\"b\":\"<!-- wp:core/p -->\"} /-->".as_bytes()), "<!-- wp:p {\"a\":\"&lt;a href=\\\"javascript:x\\\">x&lt;/a>\",\"b\":\"&lt;!-- wp:core/p -->\"} /--&gt;");
+        assert_eq!(
+            run("<!-- wp:p {\"日本\":\"😀/\\\"\\\\--<>&  \"} /-->".as_bytes()),
+            "<!-- wp:p {\"日本\":\"😀/\\u0022\\u005c\\u002d\\u002d\\u0026lt;\\u0026gt;\\u0026amp;\\u2028\\u2029\"} /-->"
+        );
+        assert_eq!(
+            run(
+                "<!-- wp:p {\"x\":-0,\"y\":-0.0,\"z\":1e-7,\"n\":9223372036854775808} /-->"
+                    .as_bytes()
+            ),
+            "<!-- wp:p {\"x\":0,\"y\":-0,\"z\":1.0e-7,\"n\":9.223372036854776e+18} /-->"
+        );
+        assert_eq!(
+            run("<!-- wp:p {\"x\":1e400} /-->".as_bytes()),
+            "<!-- wp:p  /-->"
+        );
+        assert_eq!(
+            run("<!-- wp:p {\"x\":\"\\ud800\"} /-->".as_bytes()),
+            "<!-- wp:p /-->"
+        );
+    }
+
+    // WordPress 7.2 / PHP 8.5 の wp_kses_data で確認した期待値。
+    #[test]
+    fn template_part_attributes() {
+        assert_eq!(
+            run(
+                "<!-- wp:template-part {\"tagName\":\"div\",\"nested\":{\"tagName\":\"b\"}} /-->"
+                    .as_bytes()
+            ),
+            "<!-- wp:template-part {\"tagName\":\"\",\"nested\":{\"tagName\":\"b\"}} /-->"
+        );
+        assert_eq!(
+            run("<!-- wp:x/template-part {\"tagName\":\"div\"} /-->".as_bytes()),
+            "<!-- wp:x/template-part {\"tagName\":\"div\"} /-->"
+        );
+        assert_eq!(
+            run("<!-- wp:template-part {\"tagName\":\"B\"} /-->".as_bytes()),
+            "<!-- wp:template-part {\"tagName\":\"\"} /-->"
+        );
+        assert_eq!(
+            run(
+                "<!-- wp:template-part {\"tagName\":[],\"nested\":{\"tagName\":0}} /-->".as_bytes()
+            ),
+            "<!-- wp:template-part {\"tagName\":[],\"nested\":{\"tagName\":0}} /-->"
+        );
+        assert!(
+            kses_data(
+                "<!-- wp:template-part {\"tagName\":[\"b\"]} /-->".as_bytes(),
+                UrlFlavor::LATEST
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn block_json_depth_and_invalid_utf8() {
+        // ルートを含む深さ 511 まで。512 は属性なしとして扱う。
+        for (depth, valid) in [(128, true), (510, true), (511, false)] {
+            let json = format!("{{\"a\":{}1{}}}", "[".repeat(depth), "]".repeat(depth));
+            let input = format!("<!-- wp:p {json} /-->");
+            assert_eq!(
+                run(input.as_bytes()),
+                if valid {
+                    input
+                } else {
+                    "<!-- wp:p /-->".to_string()
+                }
+            );
+        }
+        assert_eq!(
+            run(b"<!-- wp:p {\"x\":\"\xe2\x82\"} /-->"),
+            "<!-- wp:p {\"x\":\"��\"} /-->"
+        );
+    }
 }
 
 /// PHP の WP_Block_Processor との突き合わせ用（cargo test -- --ignored block_delimiter_dump）。
@@ -1653,8 +2081,16 @@ mod dump {
         let out = std::env::var("KSES_OUT").unwrap();
         let mut w = String::new();
         for line in std::fs::read_to_string(cases).unwrap().lines() {
-            let s: String = serde_json::from_str(line).unwrap();
-            let text = crate::html::strip_tags(s.as_bytes());
+            let bytes = if let Ok(s) = serde_json::from_str::<String>(line) {
+                s.into_bytes()
+            } else {
+                serde_json::from_str::<Vec<u8>>(line).unwrap()
+            };
+            let text = if std::env::var_os("KSES_RAW").is_some() {
+                bytes
+            } else {
+                crate::html::strip_tags(&bytes)
+            };
             match kses_data(&text, UrlFlavor::LATEST) {
                 Some(r) => {
                     for b in r {

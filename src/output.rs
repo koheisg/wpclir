@@ -275,7 +275,26 @@ fn json_str(s: &[u8], out: &mut String) -> Option<()> {
 fn digits(f: f64, precision: Option<usize>) -> (String, i32) {
     let s = match precision {
         Some(p) => format!("{:.*e}", p - 1, f.abs()),
-        None => format!("{:e}", f.abs()), // 元の値に戻せる最短の桁数
+        None => {
+            if f == 0.0 {
+                return ("0".to_string(), 1);
+            }
+            // PHP dtoa と同じく、最短表現が等距離なら末尾の偶数を選ぶ。
+            // Rust の LowerExp はこの場合に切り上げるので JSON の最短表現を使う。
+            let shortest = serde_json::to_string(&f.abs()).expect("finite float");
+            let (mantissa, exponent) = shortest.split_once('e').unwrap_or((&shortest, "0"));
+            let dot = mantissa.find('.').unwrap_or(mantissa.len()) as i32;
+            let mut digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+            let leading = digits.bytes().take_while(|&c| c == b'0').count();
+            digits.drain(..leading);
+            while digits.len() > 1 && digits.ends_with('0') {
+                digits.pop();
+            }
+            return (
+                digits,
+                dot - leading as i32 + exponent.parse::<i32>().expect("float exponent"),
+            );
+        }
     };
     let (mant, exp) = s.split_once('e').expect("{:e} は必ず e を含む");
     let mut d: String = mant.chars().filter(char::is_ascii_digit).collect();
@@ -533,6 +552,16 @@ mod tests {
             json_str_of(raw).unwrap(),
             "[\"akismet\\/akismet.php\",\"hello.php\"]"
         );
+    }
+
+    #[test]
+    fn shortest_float_ties_round_to_even_like_php() {
+        assert_eq!(
+            json_encode(&Value::Float(1052822594663809.25)).unwrap(),
+            "1052822594663809.2"
+        );
+        assert_eq!(serialize_float(1052822594663809.25), "1052822594663809.2");
+        assert_eq!(json_encode(&Value::Float(-0.0)).unwrap(), "-0");
     }
 
     #[test]

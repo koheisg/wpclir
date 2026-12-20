@@ -800,9 +800,7 @@ impl Options<'_> {
                     } else {
                         match crate::kses_html_api::kses_data(&text, self.url_flavor()) {
                             Some(t) => Value::Str(t),
-                            None => bail!(
-                                "wpr はまだこの値を WordPress と同じに整えられません（ブロックの区切りに見えるコメントがあります）"
-                            ),
+                            None => bail!("Cannot access offset of type array in isset or empty"),
                         }
                     }
                 }

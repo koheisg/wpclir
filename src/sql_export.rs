@@ -1,9 +1,10 @@
 //! WP-CLI search-replace の SQL export 出力。DB 接続や置換処理には触れない。
 //!
 //! 値は mysqli のテキスト結果と同じくバイト列か SQL NULL として受け取る。
-//! 数値を含む非 NULL 値はすべて引用する。UTF-8 / 単一バイトの接続用で、
+//! 数値を含む非 NULL 値はすべて引用し、接続文字セットの文字境界を保つ。
 //! db::connect と同じく NO_BACKSLASH_ESCAPES が無効であることを前提とする。
-//! 他のマルチバイト接続へ接続する CLI 側では、文字セットに応じた処理が必要。
+
+use crate::sql_charset::Charset;
 
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
@@ -25,6 +26,7 @@ pub struct InsertWriter<'a, W: Write> {
     columns: usize,
     insert_size: NonZeroUsize,
     pending: usize,
+    charset: Charset,
 }
 
 impl<'a, W: Write> InsertWriter<'a, W> {
@@ -51,7 +53,13 @@ impl<'a, W: Write> InsertWriter<'a, W> {
             columns: columns.len(),
             insert_size,
             pending: 0,
+            charset: Charset::default(),
         })
+    }
+
+    pub fn with_charset(mut self, charset: Charset) -> Self {
+        self.charset = charset;
+        self
     }
 
     /// SQL NULL は None。空文字列や文字列 "NULL" は Some として区別する。
@@ -74,7 +82,7 @@ impl<'a, W: Write> InsertWriter<'a, W> {
             }
             match value {
                 None => self.out.write_all(b"NULL")?,
-                Some(value) => write_quoted(self.out, value)?,
+                Some(value) => write_quoted(self.out, value, self.charset)?,
             }
         }
         self.out.write_all(b")")?;
@@ -98,25 +106,35 @@ fn identifier(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
-/// mysqli_real_escape_string と同じ 7 種のエスケープ（UTF-8 / 単一バイト接続）。
-/// UTF-8 として解釈せず、バイナリや不正 UTF-8 もバイト列のまま保つ。
-fn write_quoted(out: &mut impl Write, value: &[u8]) -> io::Result<()> {
+/// 文字セットの有効な多バイト列は丸ごと保存し、単一バイトと不正な先頭を逃がす。
+fn write_quoted(out: &mut impl Write, value: &[u8], charset: Charset) -> io::Result<()> {
     out.write_all(b"'")?;
-    let mut start = 0;
-    for (at, byte) in value.iter().enumerate() {
-        let escaped: &[u8] = match byte {
-            0 => b"\\0",
-            b'\n' => b"\\n",
-            b'\r' => b"\\r",
-            0x1a => b"\\Z",
-            b'\\' => b"\\\\",
-            b'\'' => b"\\'",
-            b'"' => b"\\\"",
-            _ => continue,
+    let (mut start, mut at) = (0, 0);
+    while at < value.len() {
+        let n = charset.valid_len(&value[at..]);
+        if n > 0 {
+            at += n;
+            continue;
+        }
+        let byte = value[at];
+        let escaped = if charset.escape_invalid_head(byte) {
+            Some(byte)
+        } else {
+            match byte {
+                0 => Some(b'0'),
+                b'\n' => Some(b'n'),
+                b'\r' => Some(b'r'),
+                0x1a => Some(b'Z'),
+                b'\\' | b'\'' | b'"' => Some(byte),
+                _ => None,
+            }
         };
-        out.write_all(&value[start..at])?;
-        out.write_all(escaped)?;
-        start = at + 1;
+        if let Some(escaped) = escaped {
+            out.write_all(&value[start..at])?;
+            out.write_all(&[b'\\', escaped])?;
+            start = at + 1;
+        }
+        at += 1;
     }
     out.write_all(&value[start..])?;
     out.write_all(b"'")
@@ -125,6 +143,25 @@ fn write_quoted(out: &mut impl Write, value: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multibyte_backslash_tails_and_invalid_leads() {
+        for name in ["big5", "sjis", "cp932", "gbk", "gb18030"] {
+            let mut out = Vec::new();
+            write_quoted(&mut out, b"\x81\\'", Charset::from_name(name).unwrap()).unwrap();
+            if name == "big5" {
+                assert_eq!(out, b"'\x81\\\\\\''");
+            } else {
+                assert_eq!(out, b"'\x81\\\\''");
+            }
+        }
+        let mut out = Vec::new();
+        write_quoted(&mut out, b"\xbf'", Charset::Gbk).unwrap();
+        assert_eq!(out, b"'\\\xbf\\''");
+        assert_eq!(Charset::Gb18030.valid_len(b"\x81\x30\x81\x30"), 4);
+        assert_eq!(Charset::Gb18030.valid_len(b"\x81\x30\x81"), 0);
+        assert_eq!(Charset::EucJp.valid_len(b"\x8f\xa1\xa1"), 3);
+    }
 
     #[test]
     fn sql_null_numeric_strings_and_binary_stay_distinct() {
@@ -246,7 +283,10 @@ mod tests {
                 .as_u64()
                 .map(|n| NonZeroUsize::new(n as usize).unwrap())
                 .unwrap_or(DEFAULT_INSERT_SIZE);
-            let mut writer = InsertWriter::new(&mut out, table, &columns, limit).unwrap();
+            let charset = Charset::from_name(c["charset"].as_str().unwrap_or("utf8mb4")).unwrap();
+            let mut writer = InsertWriter::new(&mut out, table, &columns, limit)
+                .unwrap()
+                .with_charset(charset);
             for row in &rows {
                 writer
                     .write_row(&row.iter().map(|v| v.as_deref()).collect::<Vec<_>>())

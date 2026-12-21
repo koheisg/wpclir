@@ -18,11 +18,16 @@ use crate::{
     db,
     regex_replace::{self, RegexReplacer},
 };
+use crate::{
+    sql_charset::Charset,
+    sql_export::{self, InsertWriter},
+};
 use anyhow::{Result, bail};
 use clap::Args;
 use mysql::prelude::Queryable;
 use mysql::{Conn, Row};
-use std::io::{IsTerminal, Write};
+use std::io::{BufWriter, IsTerminal, Write};
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 #[derive(Args, Debug)]
@@ -43,6 +48,17 @@ pub struct SearchReplaceArgs {
     /// 置き換えずに、置き換わる件数だけを数える
     #[arg(long)]
     dry_run: bool,
+    /// DB に書き込まず SQL を出力する（引数なしは標準出力、ファイルは --export=PATH）
+    #[arg(long, num_args = 0..=1, require_equals = true)]
+    export: Option<Option<String>>,
+    /// export の INSERT 1文あたりの行数（既定50）
+    #[arg(
+        long = "export_insert_size",
+        value_name = "ROWS",
+        default_value = "50",
+        allow_hyphen_values = true
+    )]
+    export_insert_size: String,
     /// 正規表現を使う
     #[arg(long)]
     regex: bool,
@@ -92,12 +108,47 @@ pub fn run(args: &SearchReplaceArgs, cfg: &WpConfig, config_path: &Path) -> Resu
         );
         return Ok(());
     }
+    if args.export.is_some() && args.dry_run {
+        bail!("You cannot supply --dry-run and --export at the same time.");
+    }
     let mut skip_columns: Vec<&str> = args.skip_columns.split(',').collect();
     // パスワードのハッシュには決して手を付けない
     skip_columns.push("user_pass");
     let skip_tables: Vec<&str> = args.skip_tables.split(',').collect();
 
     let mut conn = db::connect(cfg)?;
+    let export_stdout = matches!(args.export, Some(None));
+    let mut export_out: Option<Box<dyn Write>> = match &args.export {
+        None => None,
+        Some(None) => Some(Box::new(BufWriter::new(std::io::stdout()))),
+        Some(Some(path)) => {
+            let file = std::fs::File::create(path).map_err(|error| {
+                let message = match error.raw_os_error() {
+                    Some(2) => "No such file or directory".to_owned(),
+                    Some(13) => "Permission denied".to_owned(),
+                    Some(21) => "Is a directory".to_owned(),
+                    _ => error.to_string(),
+                };
+                anyhow::anyhow!("Unable to open export file \"{}\" for writing: fopen({}): Failed to open stream: {}.", path, path, message)
+            })?;
+            Some(Box::new(BufWriter::new(file)))
+        }
+    };
+    let charset = if export_out.is_some() {
+        // wpdb::determine_charset は utf8 を utf8mb4 にする。
+        // mysqlnd 8.5 は utf8mb3 という設定名を認識しないため、本家も既定の
+        // utf8mb4 接続のままになる（mysqli_set_charset が false を返す）。
+        if cfg.db_charset == "utf8" || cfg.db_charset.eq_ignore_ascii_case("utf8mb3") {
+            conn.query_drop("SET NAMES utf8mb4")?;
+        }
+        let name: String = conn
+            .query_first("SELECT @@character_set_client")?
+            .unwrap_or_default();
+        Charset::from_name(&name)?
+    } else {
+        Charset::default()
+    };
+    let export_size = parse_export_size(&args.export_insert_size);
     let old_json = json_strip_quotes(&args.old);
     let ctx = Ctx {
         old: &args.old,
@@ -123,6 +174,20 @@ pub fn run(args: &SearchReplaceArgs, cfg: &WpConfig, config_path: &Path) -> Resu
                 "skipped (view)".into(),
                 String::new(),
             ]);
+            continue;
+        }
+        if let Some(out) = export_out.as_mut() {
+            let (table_report, count) = export_table(
+                &mut conn,
+                out,
+                &table,
+                &replacer,
+                &skip_columns,
+                export_size,
+                charset,
+            )?;
+            report.extend(table_report);
+            total += count;
             continue;
         }
         let (primary_keys, columns) = describe(&mut conn, &table)?;
@@ -182,6 +247,12 @@ pub fn run(args: &SearchReplaceArgs, cfg: &WpConfig, config_path: &Path) -> Resu
         }
     }
 
+    if let Some(mut out) = export_out {
+        out.flush()?;
+    }
+    if export_stdout {
+        return Ok(());
+    }
     let mut out = std::io::stdout().lock();
     if !report.is_empty() {
         let headers = ["Table", "Column", "Replacements", "Type"].map(String::from);
@@ -191,26 +262,168 @@ pub fn run(args: &SearchReplaceArgs, cfg: &WpConfig, config_path: &Path) -> Resu
             write_tabular(&mut out, &headers, &report)?;
         }
     }
-    let msg = match (args.dry_run, total) {
-        (true, 1) => "1 replacement to be made.".to_string(),
-        (true, n) => format!("{n} replacements to be made."),
-        (false, n) => {
-            let mut m = if n == 1 {
-                "Made 1 replacement.".to_string()
-            } else {
-                format!("Made {n} replacements.")
-            };
-            if n > 0 && uses_object_cache(config_path) {
-                m.push_str(
+    let msg = if let Some(Some(path)) = &args.export {
+        let noun = if total == 1 {
+            "replacement"
+        } else {
+            "replacements"
+        };
+        format!("Made {total} {noun} and exported to {path}.")
+    } else {
+        match (args.dry_run, total) {
+            (true, 1) => "1 replacement to be made.".to_string(),
+            (true, n) => format!("{n} replacements to be made."),
+            (false, n) => {
+                let mut m = if n == 1 {
+                    "Made 1 replacement.".to_string()
+                } else {
+                    format!("Made {n} replacements.")
+                };
+                if n > 0 && uses_object_cache(config_path) {
+                    m.push_str(
                     " Please remember to flush your persistent object cache with `wp cache flush`.",
                 );
+                }
+                m
             }
-            m
         }
     };
     drop(out);
     crate::output::success(&msg);
     Ok(())
+}
+
+/// PHP の整数へのキャスト後の数値比較。小数の整数表記・指数・空白も本家に合わせる。
+fn parse_export_size(raw: &str) -> Option<NonZeroUsize> {
+    let s = raw.trim_matches([' ', '\t', '\r', '\n', '\x0b', '\x0c']);
+    if let Ok(n) = s.parse::<i64>() {
+        return usize::try_from(n).ok().and_then(NonZeroUsize::new);
+    }
+    let n = s.parse::<f64>().ok()?;
+    if !n.is_finite() || n <= 0.0 || n.trunc() != n {
+        return None;
+    }
+    let cast = (n.min(isize::MAX as f64) as usize).min(isize::MAX as usize);
+    if cast as f64 != n {
+        return None;
+    }
+    NonZeroUsize::new(cast)
+}
+
+fn export_table(
+    conn: &mut Conn,
+    out: &mut impl Write,
+    table: &str,
+    replacer: &Replacer,
+    skip_columns: &[&str],
+    insert_size: Option<NonZeroUsize>,
+    charset: Charset,
+) -> Result<(Vec<[String; 4]>, u64)> {
+    let table_sql = ident(table);
+    let ddl: Row = conn
+        .query_first(format!("SHOW CREATE TABLE {table_sql}"))?
+        .ok_or_else(|| anyhow::anyhow!("SHOW CREATE TABLE returned no definition for {table}"))?;
+    let ddl: Vec<u8> = ddl.get(1).unwrap_or_default();
+    sql_export::write_schema(out, table, &ddl)?;
+    let meta: Vec<Row> = conn.query(format!("DESCRIBE {table_sql}"))?;
+    let columns: Vec<String> = meta
+        .iter()
+        .map(|row| {
+            Ok(row
+                .get_opt::<String, _>("Field")
+                .transpose()?
+                .unwrap_or_default())
+        })
+        .collect::<Result<_>>()?;
+    let primary: Vec<bool> = meta
+        .iter()
+        .map(|row| row.get::<String, _>("Key").is_some_and(|k| k == "PRI"))
+        .collect();
+    let searched: Vec<bool> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, col)| {
+            !primary[i]
+                && !skip_columns
+                    .iter()
+                    .any(|s| *s == col || *s == format!("{table}.{col}"))
+        })
+        .collect();
+    let mut counts = vec![0u64; columns.len()];
+    let fields = columns
+        .iter()
+        .map(|c| ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut writer = InsertWriter::new(
+        out,
+        table,
+        &columns,
+        insert_size.unwrap_or(sql_export::DEFAULT_INSERT_SIZE),
+    )?
+    .with_charset(charset);
+    let mut offset = 0u64;
+    let mut previous_count = None;
+    let mut had_rows = false;
+    let mut warnings = Vec::new();
+    loop {
+        let count: u64 = conn
+            .query_first(format!("SELECT COUNT(*) FROM {table_sql}"))?
+            .unwrap_or(0);
+        if let Some(previous) = previous_count {
+            if count < previous {
+                offset = offset.saturating_sub(previous - count);
+            }
+        }
+        previous_count = Some(count);
+        // 本家 Iterators\Table と同じ LIMIT/OFFSET。主キーがなくても出力する。
+        let rows: Vec<Row> = conn.query(format!(
+            "SELECT {fields} FROM {table_sql} LIMIT 1000 OFFSET {offset}"
+        ))?;
+        if rows.is_empty() {
+            break;
+        }
+        had_rows = true;
+        for row in rows {
+            // query はテキストプロトコル。数値も元の文字列表記を保つ。
+            let mut values: Vec<Option<Vec<u8>>> = row
+                .unwrap()
+                .into_iter()
+                .map(|v| match v {
+                    mysql::Value::NULL => Ok(None),
+                    mysql::Value::Bytes(bytes) => Ok(Some(bytes)),
+                    _ => bail!("Unexpected non-text result during SQL export"),
+                })
+                .collect::<Result<_>>()?;
+            for (i, value) in values.iter_mut().enumerate() {
+                if searched[i] && value.as_ref().is_some_and(|v| !v.is_empty() && v != b"0") {
+                    let replacement = replacer.run(value.as_ref().unwrap(), &mut warnings);
+                    for warning in warnings.drain(..) {
+                        eprintln!("Warning: {warning}");
+                    }
+                    if replacement != *value {
+                        counts[i] += 1;
+                        *value = replacement;
+                    }
+                }
+            }
+            if insert_size.is_some() {
+                writer.write_row(&values.iter().map(|v| v.as_deref()).collect::<Vec<_>>())?;
+            }
+        }
+        offset += 1000;
+    }
+    if had_rows && insert_size.is_none() {
+        bail!("Modulo by zero");
+    }
+    writer.finish()?;
+    let total = counts.iter().sum();
+    let report = columns
+        .into_iter()
+        .zip(counts)
+        .map(|(col, count)| [table.to_owned(), col, count.to_string(), "PHP".into()])
+        .collect();
+    Ok((report, total))
 }
 
 /// DB 接続前に正規表現とオプションを検査する。
@@ -702,6 +915,35 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["wp_a", "wp_b"]
         );
+    }
+
+    #[test]
+    fn export_options_and_php_numeric_sizes() {
+        use clap::Parser;
+        for (suffix, expected) in [
+            ("--export", None),
+            ("--export=dump.sql", Some("dump.sql")),
+            ("--export=-", Some("-")),
+        ] {
+            let cli = crate::Cli::try_parse_from(["wpr", "search-replace", "old", "new", suffix])
+                .unwrap();
+            let crate::Command::SearchReplace(args) = cli.command else {
+                panic!("search-replace")
+            };
+            assert_eq!(args.export, Some(expected.map(str::to_owned)));
+        }
+        for input in ["1", "01", "+2", "2.0", "2e0", " 2 "] {
+            assert!(parse_export_size(input).is_some(), "{input}");
+        }
+        for input in ["0", "-1", "1.5", "inf", "NaN", "1x", "1e20", ""] {
+            assert!(parse_export_size(input).is_none(), "{input}");
+        }
+        if usize::BITS >= 64 {
+            assert_eq!(
+                parse_export_size("9007199254740993").unwrap().get(),
+                9007199254740993u64 as usize
+            );
+        }
     }
 
     fn regex_args(extra: &[&str]) -> SearchReplaceArgs {

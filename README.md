@@ -41,6 +41,10 @@ wpr search-replace 'old' 'new' other_table --all-tables --dry-run
 # Preview regular-expression replacements, then apply them
 wpr search-replace 'old([0-9]+)' 'new$1' --regex --dry-run
 wpr search-replace 'old([0-9]+)' 'new$1' --regex
+
+# Write replacement SQL to stdout or a file, without updating the source database
+wpr search-replace 'old' 'new' --export > database.sql
+wpr search-replace 'old' 'new' --export=database.sql --export_insert_size=50
 ```
 
 ### Search-replace table selection
@@ -60,6 +64,24 @@ On Unix, wildcard patterns use POSIX `fnmatch` with PHP 8.5's default locale
 backslash escapes. On other
 platforms, only `*` and `?` are supported. As in WP-CLI, table arguments are treated
 as patterns only when they contain `*` or `?`; otherwise they are literal names.
+
+### Search-replace SQL export
+
+`--export` emits SQL only on stdout; `--export=PATH` writes the SQL file and prints
+the report and success message. It cannot be combined with `--dry-run`. The default
+`--export_insert_size` is 50 rows per INSERT. Export reads all columns, including
+numeric and binary fields, and supports tables without a primary key. It preserves
+primary-key values and `user_pass`, and leaves empty strings and the string `"0"`
+unmodified, following WP-CLI. `--skip-columns` preserves those columns in the dump;
+`--skip-tables` omits the tables. Regex errors at the top level become SQL NULL in
+export mode, unlike the database update path which skips those cells.
+
+SQL escaping follows the effective connection character set, including UTF-8,
+single-byte sets, SJIS/CP932, Big5, GBK/GB18030 and EUC encodings. As with WP-CLI,
+export has no consistent-snapshot guarantee while another connection modifies the
+source tables. The upstream BIT-column restore limitation is also preserved:
+quoted binary BIT values may be rejected on import. Invalid INSERT sizes that make
+WP-CLI raise a PHP fatal error cause a normal error in wpr.
 
 ### Config file
 
@@ -92,8 +114,9 @@ was reproduced with the official WordPress 7.2 distribution and WP-CLI 3.0.1
 - [x] `option list` (table, csv, json, count, yaml, total_bytes, `--unserialize`)
 - [x] `option update` (plain and JSON values, `--autoload`; `sanitize_option` supports numbers, lists, HTML text, URLs, email, language, timezone and role; differences between WordPress versions handled for the option API, `sanitize_option` itself, URLs, HTML escaping, emoji, language files, roles the older `wp_kses` before 7.2 (including the HTML API attribute reading in 7.0–7.1) and the HTML API `wp_kses` in 7.2 (including block delimiter comments and their JSON attributes); email checks are the same in every version)
 - [ ] `post list` / `post get`
-- [x] `search-replace` (table arguments, `--all-tables-with-prefix`, `--all-tables`, `--dry-run`, `--skip-columns`, `--skip-tables`, `--regex`, `--regex-flags`, `--regex-delimiter`, `--regex-limit`)
-- [ ] `search-replace --export`, multisite
+- [x] `search-replace` (table arguments, `--all-tables-with-prefix`, `--all-tables`, `--dry-run`, `--skip-columns`, `--skip-tables`, `--regex`, `--regex-flags`, `--regex-delimiter`, `--regex-limit`, `--export`, `--export_insert_size`)
+- [ ] SQL export restore validation across character sets
+- [ ] multisite
 
 ## Development
 

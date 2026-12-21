@@ -15,6 +15,8 @@ mod regex_replace;
 mod replace;
 mod sanitize;
 mod serialized;
+#[allow(dead_code)] // export の CLI 接続は段階2で行う。
+mod sql_export;
 mod timezones;
 mod unicode_tables;
 mod url;

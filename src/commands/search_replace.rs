@@ -386,14 +386,16 @@ fn export_table(
         had_rows = true;
         for row in rows {
             // query はテキストプロトコル。数値も元の文字列表記を保つ。
+            let kinds = row
+                .columns_ref()
+                .iter()
+                .map(|c| c.column_type())
+                .collect::<Vec<_>>();
             let mut values: Vec<Option<Vec<u8>>> = row
                 .unwrap()
                 .into_iter()
-                .map(|v| match v {
-                    mysql::Value::NULL => Ok(None),
-                    mysql::Value::Bytes(bytes) => Ok(Some(bytes)),
-                    _ => bail!("Unexpected non-text result during SQL export"),
-                })
+                .zip(kinds)
+                .map(|(value, kind)| export_cell(value, kind))
                 .collect::<Result<_>>()?;
             for (i, value) in values.iter_mut().enumerate() {
                 if searched[i] && value.as_ref().is_some_and(|v| !v.is_empty() && v != b"0") {
@@ -424,6 +426,27 @@ fn export_table(
         .map(|(col, count)| [table.to_owned(), col, count.to_string(), "PHP".into()])
         .collect();
     Ok((report, total))
+}
+
+/// mysqlnd はテキストプロトコルの BIT マスクだけを10進文字列に直す。
+fn export_cell(value: mysql::Value, kind: mysql::consts::ColumnType) -> Result<Option<Vec<u8>>> {
+    match value {
+        mysql::Value::NULL => Ok(None),
+        mysql::Value::Bytes(bytes) => {
+            if kind == mysql::consts::ColumnType::MYSQL_TYPE_BIT {
+                if bytes.len() > 8 {
+                    bail!("MySQL BIT value exceeds 64 bits");
+                }
+                let n = bytes
+                    .iter()
+                    .fold(0u64, |n, byte| (n << 8) | u64::from(*byte));
+                Ok(Some(n.to_string().into_bytes()))
+            } else {
+                Ok(Some(bytes))
+            }
+        }
+        _ => bail!("Unexpected non-text result during SQL export"),
+    }
 }
 
 /// DB 接続前に正規表現とオプションを検査する。
@@ -915,6 +938,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["wp_a", "wp_b"]
         );
+    }
+
+    #[test]
+    fn bit_export_matches_mysqlnd_decimal_strings() {
+        use mysql::consts::ColumnType::{MYSQL_TYPE_BIT, MYSQL_TYPE_BLOB};
+        for (input, want) in [
+            (vec![0], "0"),
+            (vec![1, 0x55], "341"),
+            (vec![255; 8], "18446744073709551615"),
+        ] {
+            assert_eq!(
+                export_cell(input.clone().into(), MYSQL_TYPE_BIT).unwrap(),
+                Some(want.as_bytes().to_vec())
+            );
+            assert_eq!(
+                export_cell(input.clone().into(), MYSQL_TYPE_BLOB).unwrap(),
+                Some(input)
+            );
+        }
+        assert_eq!(
+            export_cell(mysql::Value::NULL, MYSQL_TYPE_BIT).unwrap(),
+            None
+        );
+        assert!(export_cell(vec![0u8; 9].into(), MYSQL_TYPE_BIT).is_err());
     }
 
     #[test]

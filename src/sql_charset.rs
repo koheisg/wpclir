@@ -1,5 +1,6 @@
 //! mysqli/mysqlnd の文字境界。文字コード変換は行わず、SQL エスケープ時の境界だけを見る。
 //! 参照: php-src php-8.5.11/ext/mysqlnd/mysqlnd_charset.c。
+//! gb18030 の不正先頭は PHP 8.5.14 の GHSA-2pc2-jj6q-5rph 修正を適用する。
 
 use anyhow::{Result, bail};
 
@@ -96,7 +97,7 @@ impl Charset {
             Self::EucJp => (0xa1..=0xfe).contains(&b) || b == 0x8e || b == 0x8f,
             Self::EucKr => (0xa1..=0xfe).contains(&b),
             Self::Gb2312 => (0xa1..=0xf7).contains(&b),
-            Self::Gbk => (0x81..=0xfe).contains(&b),
+            Self::Gbk | Self::Gb18030 => (0x81..=0xfe).contains(&b),
             // mysqlnd の char -> unsigned int 変換もターゲットの C char 符号性に従う。
             Self::Utf8mb3 | Self::Utf8mb4 => {
                 let c = (b as std::ffi::c_char) as u32;
@@ -107,7 +108,7 @@ impl Charset {
                         0xf0
                     }
             }
-            Self::Single | Self::Gb18030 => false,
+            Self::Single => false,
         }
     }
 }

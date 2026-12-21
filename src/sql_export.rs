@@ -164,6 +164,16 @@ mod tests {
     }
 
     #[test]
+    fn gb18030_invalid_leads_follow_fixed_mysqlnd() {
+        let mut out = Vec::new();
+        write_quoted(&mut out, b"\xbf'", Charset::Gb18030).unwrap();
+        assert_eq!(out, b"'\\\xbf\\''");
+        let mut out = Vec::new();
+        write_quoted(&mut out, b"\x81\x30\x81", Charset::Gb18030).unwrap();
+        assert_eq!(out, b"'\\\x81\x30\\\x81'");
+    }
+
+    #[test]
     fn sql_null_numeric_strings_and_binary_stay_distinct() {
         let mut out = Vec::new();
         let mut writer = InsertWriter::new(

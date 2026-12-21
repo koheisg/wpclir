@@ -79,9 +79,28 @@ export mode, unlike the database update path which skips those cells.
 SQL escaping follows the effective connection character set, including UTF-8,
 single-byte sets, SJIS/CP932, Big5, GBK/GB18030 and EUC encodings. As with WP-CLI,
 export has no consistent-snapshot guarantee while another connection modifies the
-source tables. The upstream BIT-column restore limitation is also preserved:
-quoted binary BIT values may be rejected on import. Invalid INSERT sizes that make
-WP-CLI raise a PHP fatal error cause a normal error in wpr.
+source tables. BIT fields follow mysqli's decimal-string representation; MySQL may
+reject or change those values on import depending on its SQL mode, as with WP-CLI.
+Invalid INSERT sizes that make WP-CLI raise a PHP fatal error cause a normal error
+in wpr. For malformed GB18030 input, escaping follows PHP 8.5.14's
+[upstream security fix](https://github.com/php/php-src/security/advisories/GHSA-2pc2-jj6q-5rph)
+instead of the vulnerable PHP 8.5.11 reference.
+
+The dump does not set the import connection's character set or SQL mode. Match the
+export's effective character set; with the tested WordPress/mysqlnd reference,
+`utf8` and `utf8mb3` settings result in an `utf8mb4` export connection. For a UTF-8
+export, this session configuration also permits WordPress zero-date defaults:
+
+```sh
+mysql --default-character-set=utf8mb4 \
+  --init-command="SET SESSION sql_mode='NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'" \
+  database < database.sql
+```
+
+Use the corresponding client character set for legacy exports, such as `cp932`.
+Restore comparisons cover 14 settings and literal/regex/exclusion modes; valid
+fixtures match WP-CLI and independent expected values. This does not repair
+upstream's BIT export limitation.
 
 ### Config file
 
@@ -115,7 +134,6 @@ was reproduced with the official WordPress 7.2 distribution and WP-CLI 3.0.1
 - [x] `option update` (plain and JSON values, `--autoload`; `sanitize_option` supports numbers, lists, HTML text, URLs, email, language, timezone and role; differences between WordPress versions handled for the option API, `sanitize_option` itself, URLs, HTML escaping, emoji, language files, roles the older `wp_kses` before 7.2 (including the HTML API attribute reading in 7.0–7.1) and the HTML API `wp_kses` in 7.2 (including block delimiter comments and their JSON attributes); email checks are the same in every version)
 - [ ] `post list` / `post get`
 - [x] `search-replace` (table arguments, `--all-tables-with-prefix`, `--all-tables`, `--dry-run`, `--skip-columns`, `--skip-tables`, `--regex`, `--regex-flags`, `--regex-delimiter`, `--regex-limit`, `--export`, `--export_insert_size`)
-- [ ] SQL export restore validation across character sets
 - [ ] multisite
 
 ## Development

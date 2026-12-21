@@ -11,7 +11,6 @@ mod kses_html_api;
 mod kses_legacy;
 mod options;
 mod output;
-#[allow(dead_code)] // --regex の DB 接続は段階2で行う
 mod regex_replace;
 mod replace;
 mod sanitize;

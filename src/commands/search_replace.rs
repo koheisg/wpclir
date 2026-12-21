@@ -13,7 +13,11 @@
 //! - トリガーで他のカラムが変わることがあるので、書き込んだら残りのカラムの集計をやり直す。
 
 use crate::replace::Replacer;
-use crate::{config::WpConfig, db};
+use crate::{
+    config::WpConfig,
+    db,
+    regex_replace::{self, RegexReplacer},
+};
 use anyhow::{Result, bail};
 use clap::Args;
 use mysql::prelude::Queryable;
@@ -39,6 +43,18 @@ pub struct SearchReplaceArgs {
     /// 置き換えずに、置き換わる件数だけを数える
     #[arg(long)]
     dry_run: bool,
+    /// 正規表現を使う（現在は --dry-run のみ）
+    #[arg(long)]
+    regex: bool,
+    /// PHP preg_replace の修飾子（i、m、s、u など）
+    #[arg(long, value_name = "FLAGS", default_value = "")]
+    regex_flags: String,
+    /// 正規表現のデリミタ（省略時は chr(1)）
+    #[arg(long, value_name = "DELIMITER")]
+    regex_delimiter: Option<String>,
+    /// 展開後の各文字列の置換回数上限（正の整数または -1）
+    #[arg(long, value_name = "LIMIT", allow_hyphen_values = true)]
+    regex_limit: Option<String>,
     /// 対象から外すカラム（カンマ区切り。"column" か "table.column"）
     #[arg(long, value_name = "COLUMNS", default_value = "")]
     skip_columns: String,
@@ -68,10 +84,8 @@ const CORE_TABLES: &[&str] = &[
 
 /// `config_path` は object-cache.php の有無を調べるのに使う。
 pub fn run(args: &SearchReplaceArgs, cfg: &WpConfig, config_path: &Path) -> Result<()> {
-    if args.old.is_empty() {
-        bail!("Please provide the <old> argument.");
-    }
-    if args.old == args.new {
+    let replacer = prepare_replacer(args)?;
+    if !args.regex && args.old == args.new {
         eprintln!(
             "Warning: Replacement value '{}' is identical to search value '{}'. Skipping operation.",
             args.old, args.new
@@ -84,11 +98,6 @@ pub fn run(args: &SearchReplaceArgs, cfg: &WpConfig, config_path: &Path) -> Resu
     let skip_tables: Vec<&str> = args.skip_tables.split(',').collect();
 
     let mut conn = db::connect(cfg)?;
-    let replacer = Replacer::new(
-        args.old.as_bytes(),
-        args.new.as_bytes(),
-        !args.no_recurse_objects,
-    );
     let old_json = json_strip_quotes(&args.old);
     let ctx = Ctx {
         old: &args.old,
@@ -134,20 +143,31 @@ pub fn run(args: &SearchReplaceArgs, cfg: &WpConfig, config_path: &Path) -> Resu
             })
             .collect();
 
-        let mut stats = column_stats(&mut conn, &table, &columns, &args.old, &old_json)?;
+        // 正規表現では LIKE による候補削減も、シリアライズ判定用の SQL REGEXP も使わない。
+        let mut stats = if args.regex {
+            Vec::new()
+        } else {
+            column_stats(&mut conn, &table, &columns, &args.old, &old_json)?
+        };
         let mut first = 0; // stats[0] が columns の何番目か
         for (i, col) in columns.iter().enumerate() {
-            let (matches, serialized) = stats[i - first];
-            let (count, kind) = if serialized {
-                let count = if matches == 0 {
+            let (matches, serialized) = if args.regex {
+                (None, false)
+            } else {
+                let (matches, serialized) = stats[i - first];
+                (Some(matches), serialized)
+            };
+            let php_only = args.regex || (!args.regex_flags.is_empty() && args.regex_flags != "0");
+            let (count, kind) = if php_only || serialized {
+                let count = if matches == Some(0) {
                     0
                 } else {
                     php_handle_col(&mut conn, &table, col, &primary_keys, &ctx)?
                 };
                 (count, "PHP")
-            } else if matches == 0 || args.dry_run {
-                // dry-run の件数は、文字列を含む行の数（集計済み）
-                (matches, "SQL")
+            } else if matches == Some(0) || args.dry_run {
+                // リテラルの SQL 経路は集計済みの件数を使う。
+                (matches.expect("literal column stats"), "SQL")
             } else {
                 (sql_handle_col(&mut conn, &table, col, &ctx)?, "SQL")
             };
@@ -155,7 +175,7 @@ pub fn run(args: &SearchReplaceArgs, cfg: &WpConfig, config_path: &Path) -> Resu
             total += count;
 
             // 書き込んだら、トリガーで変わったかもしれない残りのカラムを数え直す
-            if count > 0 && !args.dry_run && i + 1 < columns.len() {
+            if count > 0 && !args.dry_run && !args.regex && i + 1 < columns.len() {
                 stats = column_stats(&mut conn, &table, &columns[i + 1..], &args.old, &old_json)?;
                 first = i + 1;
             }
@@ -191,6 +211,35 @@ pub fn run(args: &SearchReplaceArgs, cfg: &WpConfig, config_path: &Path) -> Resu
     drop(out);
     crate::output::success(&msg);
     Ok(())
+}
+
+/// DB 接続前に設定を検査する。段階2の正規表現は dry-run だけを許可する。
+fn prepare_replacer(args: &SearchReplaceArgs) -> Result<Replacer> {
+    if args.old.is_empty() {
+        bail!("Please provide the <old> argument.");
+    }
+    regex_replace::parse_limit(args.regex_limit.as_deref())?;
+    if args.regex {
+        let regex = RegexReplacer::new(
+            &args.old,
+            args.new.as_bytes(),
+            &args.regex_flags,
+            args.regex_delimiter.as_deref(),
+            args.regex_limit.as_deref(),
+        )?;
+        if !args.dry_run {
+            bail!(
+                "--regex currently requires --dry-run; regex database updates are not enabled yet."
+            );
+        }
+        Ok(Replacer::regex(regex, !args.no_recurse_objects))
+    } else {
+        Ok(Replacer::new(
+            args.old.as_bytes(),
+            args.new.as_bytes(),
+            !args.no_recurse_objects,
+        ))
+    }
 }
 
 /// WP_CLI\Utils\wp_get_table_names と同じ順序で、候補を選んでから位置引数で絞る。
@@ -335,7 +384,11 @@ fn php_handle_col(
     primary_keys: &[String],
     ctx: &Ctx,
 ) -> Result<u64> {
-    let (cond, cond_params) = match_condition(col, ctx.old, ctx.old_json);
+    let (cond, cond_params) = if ctx.replacer.is_regex() {
+        ("1=1".to_string(), Vec::new())
+    } else {
+        match_condition(col, ctx.old, ctx.old_json)
+    };
     let keys_sql = primary_keys
         .iter()
         .map(|k| ident(k))
@@ -353,7 +406,7 @@ fn php_handle_col(
         .join(" AND ");
 
     let mut count = 0;
-    let mut skipped = Vec::new();
+    let mut warnings = Vec::new();
     let mut update_failed = false;
     // 前のページの最後の行の主キー
     let mut after: Option<Vec<mysql::Value>> = None;
@@ -395,7 +448,14 @@ fn php_handle_col(
             if value.is_empty() {
                 continue;
             }
-            let replaced = ctx.replacer.run(&value, &mut skipped);
+            let replaced = ctx.replacer.run(&value, &mut warnings);
+            for warning in warnings.drain(..) {
+                eprintln!("Warning: {warning}");
+            }
+            // 本家は文字列 -> null の型変化を更新・集計しない。
+            let Some(replaced) = replaced else {
+                continue;
+            };
             if replaced == value {
                 continue;
             }
@@ -422,11 +482,6 @@ fn php_handle_col(
                 }
             }
         }
-    }
-    for class in skipped {
-        eprintln!(
-            "Warning: Skipping an uninitialized class \"{class}\", replacements might not be complete."
-        );
     }
     Ok(count)
 }
@@ -645,6 +700,62 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["wp_a", "wp_b"]
         );
+    }
+
+    fn regex_args(extra: &[&str]) -> SearchReplaceArgs {
+        use clap::Parser;
+        let mut argv = vec!["wpr", "search-replace", "(old)", "$1$1"];
+        argv.extend_from_slice(extra);
+        let crate::Command::SearchReplace(args) = crate::Cli::try_parse_from(argv).unwrap().command
+        else {
+            panic!("search-replace")
+        };
+        args
+    }
+
+    #[test]
+    fn regex_dry_run_configuration_and_write_guard() {
+        let args = regex_args(&[
+            "--regex",
+            "--dry-run",
+            "--regex-limit",
+            "-1",
+            "--regex-delimiter",
+            "#",
+            "--regex-flags",
+            "i",
+        ]);
+        let r = prepare_replacer(&args).unwrap();
+        assert!(r.is_regex());
+        assert_eq!(r.run(b"OLD", &mut Vec::new()).unwrap(), b"OLDOLD");
+        assert!(
+            prepare_replacer(&regex_args(&["--regex"]))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("requires --dry-run")
+        );
+    }
+
+    #[test]
+    fn regex_options_validate_even_without_database() {
+        assert!(prepare_replacer(&regex_args(&["--regex-limit=0"])).is_err());
+        let mut args = regex_args(&["--regex", "--dry-run"]);
+        args.old = "[".into();
+        assert!(prepare_replacer(&args).is_err());
+        args.old = "o.".into();
+        args.new = "o.".into();
+        // Same pattern and replacement still performs regex substitution.
+        assert_eq!(
+            prepare_replacer(&args)
+                .unwrap()
+                .run(b"old", &mut Vec::new())
+                .unwrap(),
+            b"o.d"
+        );
+        let literal = prepare_replacer(&regex_args(&["--regex-flags=i", "--dry-run"])).unwrap();
+        assert!(!literal.is_regex());
+        assert_eq!(literal.run(b"(old)", &mut Vec::new()).unwrap(), b"$1$1");
     }
 
     #[test]

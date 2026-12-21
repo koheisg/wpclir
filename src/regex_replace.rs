@@ -40,6 +40,7 @@ pub enum MatchError {
     JitStack,
 }
 impl MatchError {
+    #[cfg(test)]
     pub fn preg_code(self) -> u32 {
         match self {
             Self::Internal => 1,

@@ -37,6 +37,10 @@ wpr search-replace 'old' 'new' 'wp_post*' wp_options --dry-run
 # Include plugin tables with the configured prefix, or all tables in this database
 wpr search-replace 'old' 'new' --all-tables-with-prefix --dry-run
 wpr search-replace 'old' 'new' other_table --all-tables --dry-run
+
+# Preview regular-expression replacements, then apply them
+wpr search-replace 'old([0-9]+)' 'new$1' --regex --dry-run
+wpr search-replace 'old([0-9]+)' 'new$1' --regex
 ```
 
 ### Search-replace table selection
@@ -88,17 +92,19 @@ was reproduced with the official WordPress 7.2 distribution and WP-CLI 3.0.1
 - [x] `option list` (table, csv, json, count, yaml, total_bytes, `--unserialize`)
 - [x] `option update` (plain and JSON values, `--autoload`; `sanitize_option` supports numbers, lists, HTML text, URLs, email, language, timezone and role; differences between WordPress versions handled for the option API, `sanitize_option` itself, URLs, HTML escaping, emoji, language files, roles the older `wp_kses` before 7.2 (including the HTML API attribute reading in 7.0–7.1) and the HTML API `wp_kses` in 7.2 (including block delimiter comments and their JSON attributes); email checks are the same in every version)
 - [ ] `post list` / `post get`
-- [x] `search-replace` (table arguments, `--all-tables-with-prefix`, `--all-tables`, `--dry-run`, `--skip-columns`, `--skip-tables`, `--regex --dry-run`)
-- [ ] `search-replace --export`, regex database updates, multisite
+- [x] `search-replace` (table arguments, `--all-tables-with-prefix`, `--all-tables`, `--dry-run`, `--skip-columns`, `--skip-tables`, `--regex`, `--regex-flags`, `--regex-delimiter`, `--regex-limit`)
+- [ ] `search-replace --export`, multisite
 
 ## Development
 
-The regex replacement engine is implemented as a DB-independent module; the
+The regex replacement engine is implemented as a DB-independent module. The
 `--regex` CLI supports `--dry-run`, including serialized values, `--regex-flags`,
 `--regex-delimiter` (default: byte 0x01), and `--regex-limit` (positive or -1,
-per expanded string). Actual regex database updates are not enabled yet.
+per expanded string). Omit `--dry-run` to apply updates.
 For example: `wpr search-replace "old([0-9]+)" 'new$1' --regex --dry-run`.
 Reports count changed rows per column, rather than individual pattern matches.
+As in WP-CLI, a runtime regex error skips a plain cell; an error inside a
+serialized value becomes null and the enclosing value is reserialized.
 The engine statically builds
 bundled PCRE2 10.50 using a C compiler and archiver. The PCRE2 build itself
 uses no system PCRE2 package, CMake, pkg-config, or build-time download; the same

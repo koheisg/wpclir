@@ -43,7 +43,7 @@ pub struct SearchReplaceArgs {
     /// 置き換えずに、置き換わる件数だけを数える
     #[arg(long)]
     dry_run: bool,
-    /// 正規表現を使う（現在は --dry-run のみ）
+    /// 正規表現を使う
     #[arg(long)]
     regex: bool,
     /// PHP preg_replace の修飾子（i、m、s、u など）
@@ -213,7 +213,7 @@ pub fn run(args: &SearchReplaceArgs, cfg: &WpConfig, config_path: &Path) -> Resu
     Ok(())
 }
 
-/// DB 接続前に設定を検査する。段階2の正規表現は dry-run だけを許可する。
+/// DB 接続前に正規表現とオプションを検査する。
 fn prepare_replacer(args: &SearchReplaceArgs) -> Result<Replacer> {
     if args.old.is_empty() {
         bail!("Please provide the <old> argument.");
@@ -227,11 +227,6 @@ fn prepare_replacer(args: &SearchReplaceArgs) -> Result<Replacer> {
             args.regex_delimiter.as_deref(),
             args.regex_limit.as_deref(),
         )?;
-        if !args.dry_run {
-            bail!(
-                "--regex currently requires --dry-run; regex database updates are not enabled yet."
-            );
-        }
         Ok(Replacer::regex(regex, !args.no_recurse_objects))
     } else {
         Ok(Replacer::new(
@@ -478,7 +473,14 @@ fn php_handle_col(
                 Ok(()) => count += 1,
                 Err(e) => {
                     update_failed = true;
-                    eprintln!("Warning: Error updating column '{col}' in table '{table}': {e}");
+                    // wpdb の last_error と同じく、クライアントの型名やコードは付けない。
+                    let message = match e {
+                        mysql::Error::MySqlError(error) => error.message,
+                        error => error.to_string(),
+                    };
+                    eprintln!(
+                        "Warning: Error updating column '{col}' in table '{table}': {message}"
+                    );
                 }
             }
         }
@@ -714,7 +716,7 @@ mod tests {
     }
 
     #[test]
-    fn regex_dry_run_configuration_and_write_guard() {
+    fn regex_configuration_for_dry_run_and_updates() {
         let args = regex_args(&[
             "--regex",
             "--dry-run",
@@ -728,13 +730,9 @@ mod tests {
         let r = prepare_replacer(&args).unwrap();
         assert!(r.is_regex());
         assert_eq!(r.run(b"OLD", &mut Vec::new()).unwrap(), b"OLDOLD");
-        assert!(
-            prepare_replacer(&regex_args(&["--regex"]))
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("requires --dry-run")
-        );
+        let update = prepare_replacer(&regex_args(&["--regex"])).unwrap();
+        assert!(update.is_regex());
+        assert_eq!(update.run(b"old", &mut Vec::new()).unwrap(), b"oldold");
     }
 
     #[test]
